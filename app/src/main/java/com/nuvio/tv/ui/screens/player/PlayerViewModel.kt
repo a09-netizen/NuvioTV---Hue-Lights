@@ -1,5 +1,6 @@
 package com.nuvio.tv.ui.screens.player
 
+import com.nuvio.tv.data.repository.AddonEventDispatcher
 import android.content.Context
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
@@ -59,6 +60,7 @@ class PlayerViewModel @Inject constructor(
     private val subtitleRepository: com.nuvio.tv.domain.repository.SubtitleRepository,
     private val parentalGuideRepository: ParentalGuideRepository,
     private val trackingScrobbleCoordinator: TrackingScrobbleCoordinator,
+    private val addonEventDispatcher: AddonEventDispatcher,
     private val traktEpisodeMappingService: TraktEpisodeMappingService,
     private val skipIntroRepository: SkipIntroRepository,
     private val playerSettingsDataStore: PlayerSettingsDataStore,
@@ -100,6 +102,8 @@ class PlayerViewModel @Inject constructor(
     private val tvRecommendationManager: com.nuvio.tv.core.recommendations.TvRecommendationManager,
     private val serverPlayback: com.nuvio.tv.data.mediaserver.ServerPlayback,
     private val serverStreams: com.nuvio.tv.data.mediaserver.ServerStreams,
+    private val usenetSourceSettings: com.nuvio.tv.core.usenet.UsenetSourceSettings,
+    watchStatsRepository: com.nuvio.tv.data.watchstats.WatchStatsRepository,
     partyRepository: com.nuvio.tv.core.party.PartyRepository,
     profileManager: com.nuvio.tv.core.profile.ProfileManager,
     savedStateHandle: SavedStateHandle
@@ -121,6 +125,7 @@ class PlayerViewModel @Inject constructor(
         subtitleRepository = subtitleRepository,
         parentalGuideRepository = parentalGuideRepository,
         trackingScrobbleCoordinator = trackingScrobbleCoordinator,
+        addonEventDispatcher = addonEventDispatcher,
         traktEpisodeMappingService = traktEpisodeMappingService,
         skipIntroRepository = skipIntroRepository,
         playerSettingsDataStore = playerSettingsDataStore,
@@ -149,7 +154,9 @@ class PlayerViewModel @Inject constructor(
         tvRecommendationManager = tvRecommendationManager,
         serverPlayback = serverPlayback,
         serverStreams = serverStreams,
+        usenetSourceSettings = usenetSourceSettings,
         party = partyRepository,
+        watchStatsRepository = watchStatsRepository,
         profileId = savedStateHandle.get<String>("profileId")?.toIntOrNull()
             ?: profileManager.activeProfileId.value,
         savedStateHandle = savedStateHandle,
@@ -223,16 +230,23 @@ class PlayerViewModel @Inject constructor(
 
     fun getCurrentHeaders(): Map<String, String> = controller.getCurrentHeaders()
 
+    internal fun getStreamTypeLabel(): String =
+        streamTypeLabel(controller.currentStreamType(), uiState.value.currentStreamAddonName)
+
     fun getCurrentFileSizeBytes(): Long? = controller.currentVideoSize
 
-    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    fun getPlayerNativeMemoryBytes(): Long? {
-        val allocator = controller._loadControl?.allocator as? androidx.media3.exoplayer.upstream.DefaultAllocator ?: return null
-        return allocator.totalBytesAllocated.toLong().coerceAtLeast(0L)
-    }
+    internal fun getPlaybackMemorySnapshot(): PlaybackMemorySnapshot =
+        controller.capturePlaybackMemorySnapshot()
 
     fun stopAndRelease() {
         postPlayRecommendationController.stop()
+        // Let go of the picture before the player is shut down. On some boxes (Xiaomi and
+        // other Amlogic ones) a video view still tied to a shut-down player keeps its picture
+        // layer on screen, so the next page stays black or grey until the app is restarted.
+        controller.exoPlayerView?.let { view ->
+            runCatching { view.player = null }
+            runCatching { view.visibility = android.view.View.GONE }
+        }
         controller.stopAndRelease()
     }
 
@@ -296,6 +310,10 @@ class PlayerViewModel @Inject constructor(
         controller.onEvent(event)
     }
 
+    fun setRemotePaused(paused: Boolean) = controller.setRemotePaused(paused)
+
+    fun cancelRemoteNativeGesture() = controller.cancelRemoteNativeGesture()
+
     fun playerMediaInfo(): PlayerMediaInfo = controller.playerMediaInfo()
 
     fun playerStreamFilename(): String? = controller.currentFilename
@@ -342,6 +360,13 @@ class PlayerViewModel @Inject constructor(
         onResult: (Boolean) -> Unit
     ) {
         val url = controller.getCurrentStreamUrl()
+        if (com.nuvio.tv.core.player.isStalkerPlaybackAddress(url)) {
+            android.widget.Toast.makeText(activityContext,
+                com.nuvio.tv.core.player.STALKER_EXTERNAL_PLAYBACK_UNAVAILABLE,
+                android.widget.Toast.LENGTH_LONG).show()
+            onResult(false)
+            return
+        }
         if (url.isBlank()) {
             onResult(false)
             return
@@ -387,7 +412,7 @@ class PlayerViewModel @Inject constructor(
             val cachedSubtitles = subtitleInputs?.let { inputs ->
                 try {
                     withTimeoutOrNull(10_000L) {
-                        subtitleFileCache.cacheSubtitles(inputs)
+                        subtitleFileCache.cacheSubtitles(inputs, controller.playingSubtitleEpisode())
                     }
                 } catch (_: Exception) {
                     // Subtitle forwarding is best-effort; the external launch must still proceed.

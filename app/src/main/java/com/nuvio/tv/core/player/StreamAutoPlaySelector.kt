@@ -1,6 +1,7 @@
 package com.nuvio.tv.core.player
 
 import com.nuvio.tv.core.build.AppFeaturePolicy
+import com.nuvio.tv.core.usenet.BuiltInUsenetService
 import com.nuvio.tv.data.local.StreamAutoPlayMode
 import com.nuvio.tv.data.local.StreamAutoPlaySource
 import com.nuvio.tv.domain.model.AddonStreams
@@ -16,6 +17,13 @@ object StreamAutoPlaySelector {
         preferredNames: Set<String> = emptySet()
     ): List<AddonStreams> {
         if (streams.isEmpty()) return streams
+        // Live TV fork: the On Demand tab goes where it's set in Live TV settings (first, after
+        // the first addon, or last), not wherever sorting by installed addons would put it.
+        val onDemand = streams.firstOrNull { it.addonName == com.nuvio.tv.livetv.ondemand.OnDemandStreams.GROUP_NAME }
+        if (onDemand != null) {
+            val rest = orderAddonStreams(streams.filter { it !== onDemand }, installedOrder, preferredNames)
+            return com.nuvio.tv.livetv.ondemand.OnDemandStreams.placeTab(rest, onDemand)
+        }
         if (preferredNames.isNotEmpty()) {
             val (preferred, rest) = streams.partition { it.addonName in preferredNames }
             return preferred + orderAddonStreams(rest, installedOrder)
@@ -32,14 +40,19 @@ object StreamAutoPlaySelector {
             it.streams.any { stream -> stream.isDirectDebrid() }
         }
         if (installedOrder.isEmpty()) return directDebridEntries + remainingEntries
-        val (addonEntries, pluginEntries) = remainingEntries.partition { it.addonName in addonRankByName }
-        val orderedAddons = addonEntries.sortedBy { addonRankByName.getValue(it.addonName) }
+        fun orderName(group: AddonStreams): String =
+            if (group.streams.isNotEmpty() && group.streams.all { it.builtInUsenetRank != null }) {
+                BuiltInUsenetService.GROUP_NAME
+            } else group.addonName
+        val (addonEntries, pluginEntries) = remainingEntries.partition { orderName(it) in addonRankByName }
+        val orderedAddons = addonEntries.sortedBy { addonRankByName.getValue(orderName(it)) }
         return directDebridEntries + orderedAddons + pluginEntries
     }
 
     private fun isPlayable(stream: Stream): Boolean {
-        // External URL streams (e.g. error pages, web links) are not playable.
-        if (stream.isExternal()) return false
+        // External URL streams (e.g. error pages, web links) are not playable,
+        // except nuvio:// links, which open a page inside Nuvio.
+        if (stream.isExternal()) return stream.externalUrl?.startsWith("nuvio://", ignoreCase = true) == true
         if (stream.serverTarget != null) return true
         // Streams with a direct URL are always playable regardless of debrid cache status.
         if (stream.getStreamUrl() != null) return true
@@ -52,9 +65,10 @@ object StreamAutoPlaySelector {
         }
         return stream.isTorrent() ||
             stream.isDirectDebrid() ||
+            stream.isUsenet() ||
             // A YouTube id is resolved to a playable URL on the device when the stream is played.
             // Builds without in-app YouTube playback open the watch page instead, an external link.
-            (AppFeaturePolicy.inAppTrailerPlaybackEnabled && stream.youTubeIdToResolve() != null)
+            (AppFeaturePolicy.youTubeTrailerPlaybackEnabled && stream.youTubeIdToResolve() != null)
     }
 
     /**
@@ -103,7 +117,9 @@ object StreamAutoPlaySelector {
         selectedPlugins: Set<String>,
         preferredBingeGroup: String? = null,
         preferBingeGroupInSelection: Boolean = false,
-        bingeGroupOnly: Boolean = false
+        bingeGroupOnly: Boolean = false,
+        qualityRules: com.nuvio.tv.domain.model.DebridStreamPreferences? = null,
+        lowQualityGroups: LowQualityGroups = LowQualityGroups.PUSH_DOWN
     ): Stream? {
         if (streams.isEmpty()) return null
 
@@ -113,17 +129,28 @@ object StreamAutoPlaySelector {
             source
         }
 
+        // Built-in Usenet is a source the user set up like an addon, not a plugin.
+        fun sourceName(stream: Stream) =
+            if (stream.builtInUsenetRank != null) BuiltInUsenetService.GROUP_NAME else stream.addonName
+        fun isAddonStream(stream: Stream) =
+            sourceName(stream) in installedAddonNames || sourceName(stream) == BuiltInUsenetService.GROUP_NAME
         val sourceScopedStreams = when (effectiveSource) {
             StreamAutoPlaySource.ALL_SOURCES -> streams
-            StreamAutoPlaySource.INSTALLED_ADDONS_ONLY -> streams.filter { it.serverTarget != null || it.addonName in installedAddonNames }
-            StreamAutoPlaySource.ENABLED_PLUGINS_ONLY -> streams.filter { it.addonName !in installedAddonNames }
+            StreamAutoPlaySource.INSTALLED_ADDONS_ONLY -> streams.filter { it.serverTarget != null || isAddonStream(it) }
+            StreamAutoPlaySource.ENABLED_PLUGINS_ONLY -> streams.filter { !isAddonStream(it) }
+        }.filterNot {
+            // Live TV fork: provider copies (📡 On Demand) aren't picked automatically, except to
+            // carry on a show you're already watching from your provider (same binge group), or
+            // when set to be allowed in Live TV settings (with On Demand as the first tab).
+            it.addonName == com.nuvio.tv.livetv.ondemand.OnDemandStreams.GROUP_NAME &&
+                !com.nuvio.tv.livetv.ondemand.OnDemandStreams.autoPlayAllowed &&
+                preferredBingeGroup?.trim() != com.nuvio.tv.livetv.ondemand.OnDemandStreams.BINGE_GROUP
         }
         val candidateStreams = sourceScopedStreams.filter { stream ->
-            val isAddonStream = stream.addonName in installedAddonNames
             if (stream.serverTarget != null) {
                 true
-            } else if (isAddonStream) {
-                selectedAddons.isEmpty() || stream.addonName in selectedAddons
+            } else if (isAddonStream(stream)) {
+                selectedAddons.isEmpty() || sourceName(stream) in selectedAddons
             } else {
                 selectedPlugins.isEmpty() || stream.addonName in selectedPlugins
             }
@@ -135,7 +162,17 @@ object StreamAutoPlaySelector {
         // filter would otherwise drop a plugin result set and open the sidebar.
         val targetBingeGroup = preferredBingeGroup?.trim().orEmpty()
         if (preferBingeGroupInSelection && targetBingeGroup.isNotEmpty()) {
-            val bingeGroupMatch = selectBingeGroupMatch(streams, targetBingeGroup)
+            // Best quality: when several links share the binge group, take the best of them.
+            val sameGroup = if (mode == StreamAutoPlayMode.QUALITY_RANK) {
+                streams.filter { !it.isExternal() && it.behaviorHints?.bingeGroup == targetBingeGroup && isPlayable(it) }
+            } else {
+                emptyList()
+            }
+            val bingeGroupMatch = if (sameGroup.size > 1) {
+                StreamQualityRank.rank(sameGroup, qualityRules, lowQualityGroups).firstOrNull()
+            } else {
+                selectBingeGroupMatch(streams, targetBingeGroup)
+            }
             if (bingeGroupMatch != null) return bingeGroupMatch
             // When bingeGroupOnly is set (MANUAL mode with only binge-group
             // preference enabled), don't fall back to a non-matching stream —
@@ -152,6 +189,8 @@ object StreamAutoPlaySelector {
         return when (mode) {
             StreamAutoPlayMode.MANUAL -> null
             StreamAutoPlayMode.FIRST_STREAM -> candidateStreams.firstOrNull { isPlayable(it) }
+            StreamAutoPlayMode.QUALITY_RANK ->
+                StreamQualityRank.rank(candidateStreams.filter { isPlayable(it) }, qualityRules, lowQualityGroups).firstOrNull()
             StreamAutoPlayMode.REGEX_MATCH -> {
                 val pattern = regexPattern.trim()
 
@@ -169,7 +208,9 @@ object StreamAutoPlaySelector {
                     .toList()
 
                 val excludeRegex = if (exclusionWords.isNotEmpty()) {
-                    Regex("\\b(${exclusionWords.joinToString("|")})\\b", RegexOption.IGNORE_CASE)
+                    runCatching {
+                        Regex("\\b(${exclusionWords.joinToString("|")})\\b", RegexOption.IGNORE_CASE)
+                    }.getOrNull()
                 } else null
 
                 // 1. Build list of ALL regex‑matching streams

@@ -97,6 +97,7 @@ fun CatalogRowSection(
     focusedPosterBackdropExpandDelaySeconds: Int = 3,
     focusedPosterBackdropTrailerEnabled: Boolean = false,
     focusedPosterBackdropTrailerMuted: Boolean = true,
+    descriptionAutoScrollEnabled: Boolean = false,
     trailerPreviewUrls: Map<String, String> = emptyMap(),
     trailerPreviewAudioUrls: Map<String, String> = emptyMap(),
     onRequestTrailerPreview: (MetaPreview) -> Unit = {},
@@ -294,15 +295,19 @@ fun CatalogRowSection(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(NuvioTheme.spacing.xs)) {
-                Text(
-                    text = catalogTitle.ifBlank { " " },
-                    style = MaterialTheme.typography.headlineMedium.copy(
-                        textDirection = catalogTitle.contentTextDirection()
-                    ),
-                    color = if (catalogTitle.isBlank()) Color.Transparent else NuvioTheme.colors.TextPrimary,
-                    maxLines = 3,
-                    overflow = TextOverflow.Clip
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = catalogTitle.ifBlank { " " },
+                        style = MaterialTheme.typography.headlineMedium.copy(
+                            textDirection = catalogTitle.contentTextDirection()
+                        ),
+                        color = if (catalogTitle.isBlank()) Color.Transparent else NuvioTheme.colors.TextPrimary,
+                        maxLines = 3,
+                        overflow = TextOverflow.Clip
+                    )
+                    // Live TV fork: "Live TV ▲" hint when this is the top row.
+                    com.nuvio.tv.livetv.home.LiveTvHomeHint()
+                }
                 if (showAddonName) {
                     val addonText = if (catalogTitle.isBlank()) " " else stringResource(R.string.catalog_from_addon, catalogRow.addonName)
                     Text(
@@ -436,6 +441,7 @@ fun CatalogRowSection(
                     focusedPosterBackdropExpandDelaySeconds = focusedPosterBackdropExpandDelaySeconds,
                     focusedPosterBackdropTrailerEnabled = focusedPosterBackdropTrailerEnabled,
                     focusedPosterBackdropTrailerMuted = focusedPosterBackdropTrailerMuted,
+                    descriptionAutoScrollEnabled = descriptionAutoScrollEnabled,
                     trailerPreviewUrl = trailerPreviewUrls[item.id],
                     trailerPreviewAudioUrl = trailerPreviewAudioUrls[item.id],
                     onRequestTrailerPreview = latestOnRequestTrailerPreview,

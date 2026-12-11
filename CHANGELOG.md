@@ -5,6 +5,24 @@ Every release increments `versionCode` and `versionName` in `app/build.gradle.kt
 
 ---
 
+## [v1.3.0] - 2026-12-10 (`versionCode: 1086`)
+
+### Major Update: Merged Official `NuvioTV 1.2.0-beta.6` + `NuvioPlusIPTV 1.2.0-beta.6.2` (Native Xtream Codes / IPTV) + Ambient Light Sync for Live TV
+- **Full Native Xtream Codes & IPTV Suite (via `homelessbrian/NuvioPlusIPTV 1.2.0-beta.6.2`):**
+  - **Xtream Codes Logins:** Native Live TV channels and Movies & Series (On Demand) import with Auto/TS/HLS stream format selection and phone-assisted setup.
+  - **M3U Playlists, XMLTV EPG & Stalker/Ministra Portals:** Merged TiviMate-style Live TV guide, channel pinning, custom groups, A–Z sorting, catch-up, recordings with native Comskip commercial skipping, 4-pane Multiview, Sports Hub with live scores, Calendar, offline VOD downloads, and built-in WireGuard/OpenVPN playback VPN.
+  - **Low-RAM Big-Playlist Optimizations:** Includes `1.2.0-beta.6.1` & `6.2` memory fixes so large playlists and multiple EPG guides run smoothly on Chromecast with Google TV and small Android TV boxes.
+- **Official Upstream `NuvioMedia/NuvioTV` (`1.2.0-beta.2` → `1.2.0-beta.6`):**
+  - **Chromecast & Home Performance:** Major Home screen smoothness rewrite (`LightweightCard`, 2-slot hero A/B backdrops, quarter-size thumbnail blur, zero-recomposition shimmer) + Chromecast D-pad/IME fixes.
+  - **Player, Subtitles & Video:** New Subtitle Sync Panel & CC toggle, audio-based subtitle sync fallback, opt-in Dolby Vision Level 5 offset zeroing, VC-1 / tunneled decoder fallback, BDAV non-IDR H.264 & DTS-HD fixes, and source-switch position retention.
+  - **Media Servers, Usenet & Tracking:** Plex Media Server, Silo API, per-profile Jellyfin/Emby logins, rebuilt disk-persisted Trakt snapshot sync engine, Usenet connection tuner & indexer overrides, and frosted glass sidepanel toggle.
+- **Ambient Light Sync Now Works on Live TV / Xtream Codes Channels (`LiveTvComponents.kt`):**
+  - Hooked `HueOverlayController.shouldUseTextureView()` into `LivePlayerSurface` so Philips Hue, Govee LAN, and Nanoleaf lights sync automatically during fullscreen Live TV playback whenever Ambient Light Sync is ON (and revert cleanly to native `SurfaceView` when OFF).
+- **Seamless In-Place Upgrade & OTA Updates (`app/build.gradle.kts`):**
+  - Preserved `applicationId = "com.nuvio.tv"`, persistent signing key, and GitHub OTA updater (`a09-netizen/NuvioTV---Hue-Lights`) so `v1.3.0` updates directly over `v1.2.5` without losing settings, addons, or Hue/Govee light pairings.
+
+---
+
 ## [v1.2.5] - 2026-11-17 (`versionCode: 1084`)
 
 ### Fixed (Prevent Govee H6061 & Hue Bridge Mid-Playback Dropouts)

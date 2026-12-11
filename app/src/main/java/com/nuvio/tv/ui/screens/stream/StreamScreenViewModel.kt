@@ -19,9 +19,7 @@ import com.nuvio.tv.core.player.StreamAutoPlayPolicy
 import com.nuvio.tv.core.player.StreamAutoPlaySelector
 import com.nuvio.tv.core.tracking.TrackingMediaKind
 import com.nuvio.tv.core.tracking.TrackingMediaReference
-import com.nuvio.tv.core.tracking.TrackingScrobbleAction
 import com.nuvio.tv.core.tracking.TrackingScrobbleCoordinator
-import com.nuvio.tv.core.tracking.TrackingScrobbleEvent
 import com.nuvio.tv.core.tracking.buildTrackingMediaReference
 import com.nuvio.tv.core.util.parseRuntimeMinutes
 import com.nuvio.tv.core.streams.StreamBadgePresentation
@@ -41,20 +39,29 @@ import com.nuvio.tv.domain.model.AddonStreams
 import com.nuvio.tv.domain.model.Meta
 import com.nuvio.tv.domain.model.Stream
 import com.nuvio.tv.domain.model.Video
-import com.nuvio.tv.domain.model.WatchProgress
 import com.nuvio.tv.domain.model.StreamDebridCacheState
 import com.nuvio.tv.domain.model.enabledAddons
+import com.nuvio.tv.domain.model.flattenInSearchOrder
 import com.nuvio.tv.domain.repository.AddonRepository
 import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.StreamRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
+import com.nuvio.tv.livetv.ondemand.CatalogDownloadPick
+import com.nuvio.tv.livetv.ondemand.OnDemandStreams
+import com.nuvio.tv.livetv.ondemand.canDownloadCatalogStream
+import com.nuvio.tv.livetv.ondemand.PlaylistDownloadPick
 import com.nuvio.tv.ui.components.SourceChipItem
 import com.nuvio.tv.ui.components.SourceChipStatus
+import com.nuvio.tv.ui.screens.player.AutoPlayResolveAttempt
+import com.nuvio.tv.ui.screens.player.SourceFallbackHandoff
 import com.nuvio.tv.ui.screens.player.StreamSidecarSubtitles
+import com.nuvio.tv.ui.screens.player.nextSourceFallbackCandidate
+import com.nuvio.tv.ui.screens.player.resolveWithSourceFallback
 import com.nuvio.tv.ui.util.localizedGenreLabel
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -67,6 +74,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -98,9 +106,11 @@ class StreamScreenViewModel @Inject constructor(
     private val debridStreamPresentation: DebridStreamPresentation,
     private val youTubeStreamResolver: YouTubeStreamResolver,
     private val externalPlaybackTracker: com.nuvio.tv.core.player.ExternalPlaybackTracker,
+    val rewatchConsentRepository: com.nuvio.tv.data.simkl.SimklRewatchConsentRepository,
     private val subtitleRepository: com.nuvio.tv.domain.repository.SubtitleRepository,
     private val subtitleFileCache: com.nuvio.tv.core.player.SubtitleFileCache,
     private val torrentService: TorrentService,
+    private val usenetSourceSettings: com.nuvio.tv.core.usenet.UsenetSourceSettings,
     private val serverStreams: ServerStreams,
     private val serverPlayback: ServerPlayback,
     party: com.nuvio.tv.core.party.PartyRepository,
@@ -110,15 +120,34 @@ class StreamScreenViewModel @Inject constructor(
     private var autoPlayHandledForSession = false
     private var directAutoPlayModeInitializedForSession = false
     private var directAutoPlayFlowEnabledForSession = false
+
+    /** The add-ons the auto source selection picked from, so its fallback picks by the same rules. */
+    private var autoPlayInstalledAddonNames: Set<String> = emptySet()
     private var isTorrentStreamStarted = false
     private var streamLoadJob: Job? = null
+    private var sourceCollectionCompleted: CompletableDeferred<Unit>? = null
     private var streamLoadScope: kotlinx.coroutines.CoroutineScope? = null
     private var streamLoadCompleted = false
+    private var streamLoadRequestId = 0L
+    private var sourceRecoveryJob: Job? = null
+    // Add-ons failed and only On Demand copies came back: one automatic retry per open.
+    private var onDemandOnlyRetryJob: Job? = null
+    private var onDemandOnlyRetried = false
+    private var currentSearchPriorityBingeGroup: String? = null
+    private val usenetPrefetchOwner = Any()
+    private var usenetSelectionStarted = false
     private var sourceChipErrorDismissJob: Job? = null
     private var pendingCacheSaveJob: Job? = null
     private var streamBadgePresentationJob: Job? = null
     private var streamFilterExpandJob: Job? = null
     private var streamFilterFullList: List<Stream> = emptyList()
+    // Best quality first (Settings > Playback > Stream Selection > Sort sources).
+    @Volatile private var listSortBestFirst = false
+    @Volatile private var listQualityRules: com.nuvio.tv.domain.model.DebridStreamPreferences? = null
+    @Volatile private var listLowQuality = com.nuvio.tv.core.player.LowQualityGroups.PUSH_DOWN
+    @Volatile private var listOrder: com.nuvio.tv.core.player.StreamListOrder? = null
+    private var listOrderJob: Job? = null
+    private val listOrderLock = Any()
     private var streamBadgePresentationRequestId = 0L
     private var badgedAddonNames: Set<String> = emptySet()
     private var playbackMetaVideos: List<Video>? = null
@@ -147,9 +176,10 @@ class StreamScreenViewModel @Inject constructor(
     private val contentLanguage: String? = savedStateHandle.getOptionalString("contentLanguage")
     private val playbackProfileId: Int = savedStateHandle.get<String>("profileId")?.toIntOrNull()
         ?: profileManager.activeProfileId.value
-    private val manualSelection: Boolean = savedStateHandle.get<String>("manualSelection")
-        ?.toBooleanStrictOrNull()
-        ?: false
+    private val currentProfileId = profileManager.activeProfileId
+    val downloadMode: Boolean = savedStateHandle.get<String>("downloadMode") == "true"
+    private val manualSelection: Boolean = downloadMode ||
+        savedStateHandle.get<String>("manualSelection") == "true"
     private val streamCacheKey: String = "${contentType.lowercase()}|$videoId"
     private val partyKey: String = com.nuvio.tv.core.party.partyMediaKey(
         metaType = contentType,
@@ -259,13 +289,9 @@ class StreamScreenViewModel @Inject constructor(
                                 }
                             )
                         }
-                        val updatedAllStreams = updatedAddonStreams.flatMap { it.streams }
+                        val updatedAllStreams = updatedAddonStreams.flattenInSearchOrder()
                         val currentFilter = state.selectedAddonFilter
-                        val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
-                            updatedAllStreams
-                        } else {
-                            updatedAllStreams.filter { it.addonName == currentFilter }
-                        })
+                        val fullFiltered = viewOf(updatedAllStreams, currentFilter)
                         streamFilterFullList = fullFiltered
                         val pageEnd = state.filteredStreams.size
                             .coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
@@ -288,16 +314,32 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     init {
-        viewModelScope.launch {
-            _uiState
-                .map { state -> state.directAutoPlayMessage to state.directAutoPlayProgress }
-                .distinctUntilChanged()
-                .collectLatest { (message, progress) ->
-                    externalPlaybackTracker.updateAutoNextOverlayStatus(message, progress)
+        if (!downloadMode) {
+            viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                // Links kept by earlier versions still hold their indexer's API key: take it out.
+                runCatching {
+                    val sources = usenetSourceSettings.read()
+                    if (sources.indexers.isNotEmpty()) streamLinkCacheDataStore.rewriteNzbUrls {
+                        com.nuvio.tv.core.usenet.BuiltInUsenetService.withoutApiKeys(it, sources)
+                    }
                 }
+            }
+            viewModelScope.launch {
+                // A release tried while this list is shown is labelled: moved to the end when it failed for good.
+                val unplayable = com.nuvio.tv.core.usenet.UnplayableReleases.get(context)
+                unplayable.revision.drop(1).collect { arrangeUsenetOutcomes(unplayable) }
+            }
+            viewModelScope.launch {
+                _uiState
+                    .map { state -> state.directAutoPlayMessage to state.directAutoPlayProgress }
+                    .distinctUntilChanged()
+                    .collectLatest { (message, progress) ->
+                        externalPlaybackTracker.updateAutoNextOverlayStatus(message, progress)
+                    }
+            }
         }
         if (manualSelection) {
-            // Returning from a playback error: keep the user on stream selection.
+            // A manual playback or download picker must wait for the user to choose a stream.
             autoPlayHandledForSession = true
             directAutoPlayModeInitializedForSession = true
             directAutoPlayFlowEnabledForSession = false
@@ -314,16 +356,47 @@ class StreamScreenViewModel @Inject constructor(
         }
         loadMissingMetaDetailsIfNeeded()
         loadStreams()
+        viewModelScope.launch {
+            streamRepository.sourceNetworkRecovery.collect { recoverSourcesAfterNetwork() }
+        }
     }
 
     private fun SavedStateHandle.getOptionalString(key: String): String? {
         return get<String>(key)?.takeIf { it.isNotBlank() }
     }
 
+    /** A source the download list can offer: a file link, a debrid result, or your provider's On Demand copy. */
+    private fun canDownloadFromList(stream: Stream): Boolean =
+        canDownloadCatalogStream(stream) || OnDemandStreams.downloadPick(stream) != null
+
+    /** Your provider's copy of this title, handed to the On Demand downloader. */
+    internal fun onDemandDownloadPick(stream: Stream): PlaylistDownloadPick? =
+        if (downloadMode && playbackProfileId == currentProfileId.value) OnDemandStreams.downloadPick(stream) else null
+
+    internal fun catalogDownloadPick(stream: Stream): CatalogDownloadPick? {
+        if (!downloadMode || playbackProfileId != currentProfileId.value ||
+            videoId.isBlank() || !canDownloadCatalogStream(stream)
+        ) return null
+        return CatalogDownloadPick(
+            videoId = videoId,
+            title = contentName ?: title,
+            season = season,
+            episode = episode,
+            stream = stream,
+            episodeTitle = episodeName,
+            poster = _uiState.value.poster ?: poster,
+            still = if (episode == null) null
+                else playbackMetaVideos?.firstOrNull { it.id == videoId }?.thumbnail?.takeIf { it.isNotBlank() },
+            year = (_uiState.value.year ?: year)?.take(4)?.toIntOrNull(),
+            contentId = contentId ?: videoId.substringBefore(":")
+        )
+    }
+
     fun onEvent(event: StreamScreenEvent) {
         when (event) {
             is StreamScreenEvent.OnAddonFilterSelected -> filterByAddon(event.addonName)
             is StreamScreenEvent.OnStreamSelected -> {
+                usenetSelectionStarted = true
                 cancelStreamsLoad()
             }
             StreamScreenEvent.OnAutoPlayConsumed -> {
@@ -363,6 +436,8 @@ class StreamScreenViewModel @Inject constructor(
             StreamScreenEvent.OnBackPress -> { /* Handle in screen */ }
             StreamScreenEvent.OnResume -> {
                 hostInForeground.value = true
+                usenetSelectionStarted = false
+                prefetchTopUsenet()
                 if (!externalPlaybackTracker.isTracking) {
                     streamRepository.setLocalPluginSearchPaused(false)
                 }
@@ -371,11 +446,13 @@ class StreamScreenViewModel @Inject constructor(
                 if (!streamLoadCompleted && streamLoadJob == null) {
                     loadStreams()
                 }
+                recoverSourcesAfterNetwork()
             }
         }
     }
 
     fun cancelStreamsLoad() {
+        if (!usenetSelectionStarted) com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.cancelPrefetch(usenetPrefetchOwner)
         streamLoadScope?.cancel()
         streamLoadScope = null
         streamLoadJob = null
@@ -391,7 +468,46 @@ class StreamScreenViewModel @Inject constructor(
         return streamAutoPlayMode != StreamAutoPlayMode.MANUAL
     }
 
-    private fun loadStreams(forceRefresh: Boolean = false) {
+    private fun recoverSourcesAfterNetwork() {
+        sourceRecoveryJob?.cancel()
+        val request = streamLoadRequestId
+        val completed = sourceCollectionCompleted
+        sourceRecoveryJob = viewModelScope.launch {
+            // The outer load may still be waiting for its autoplay watchdog after sources end.
+            completed?.await()
+            fun mayRecover(): Boolean = request == streamLoadRequestId && hostInForeground.value &&
+                currentProfileId.value == playbackProfileId && !externalPlaybackTracker.isTracking &&
+                !usenetSelectionStarted && _uiState.value.autoPlayStream == null &&
+                _uiState.value.autoPlayPlaybackInfo == null
+            if (!mayRecover()) return@launch
+            val needed = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    streamRepository.needsSourceRecovery(contentType, videoId, season, episode, currentSearchPriorityBingeGroup)
+                }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { false }
+            ensureActive()
+            if (needed && mayRecover()) loadStreams(recovering = true)
+        }
+    }
+
+    private fun loadStreams(forceRefresh: Boolean = false, recovering: Boolean = false) {
+        if (!recovering) sourceRecoveryJob?.cancel()
+        onDemandOnlyRetryJob?.cancel()
+        onDemandOnlyRetryJob = null
+        if (!recovering) {
+            onDemandOnlyRetried = false
+            updateUiStateIfChanged { if (it.sourceNotice == null) it else it.copy(sourceNotice = null) }
+        }
+        streamLoadRequestId += 1
+        if (recovering) {
+            // Refresh the visible picker; network recovery must never select or start playback.
+            autoPlayHandledForSession = true
+            directAutoPlayModeInitializedForSession = true
+            directAutoPlayFlowEnabledForSession = false
+        }
+        usenetSelectionStarted = false
+        if (forceRefresh) com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.cancelPrefetch(usenetPrefetchOwner)
         streamRepository.setLocalPluginSearchPaused(false)
         streamLoadScope?.cancel()
         streamLoadScope = null
@@ -404,9 +520,15 @@ class StreamScreenViewModel @Inject constructor(
         sourceChipErrorDismissJob?.cancel()
         val newScope = kotlinx.coroutines.CoroutineScope(viewModelScope.coroutineContext + kotlinx.coroutines.SupervisorJob())
         streamLoadScope = newScope
+        val collectionCompleted = CompletableDeferred<Unit>()
+        sourceCollectionCompleted = collectionCompleted
         streamLoadJob = newScope.launch {
             streamLoadCompleted = false
             val playerSettings = playerSettingsDataStore.playerSettings.first()
+            listSortBestFirst = playerSettings.streamListSort == com.nuvio.tv.data.local.StreamListSort.BEST_QUALITY_FIRST
+            listQualityRules = playerSettings.streamQualityRules
+            listLowQuality = playerSettings.streamLowQualityGroups
+            listOrder = null
             if (manualSelection) {
                 directAutoPlayModeInitializedForSession = true
                 directAutoPlayFlowEnabledForSession = false
@@ -465,7 +587,30 @@ class StreamScreenViewModel @Inject constructor(
                     contentKey = streamCacheKey,
                     maxAgeMs = playerSettings.streamReuseLastLinkCacheHours * 60L * 60L * 1000L
                 )
-                if (cached != null) {
+                // A Usenet release opens again like a chosen result, with today's providers, unless
+                // it has failed since or no provider is enabled; the list then shows as usual.
+                val cachedUsenet = cached?.nzbUrl?.let { nzbUrl ->
+                    val sources = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        runCatching { usenetSourceSettings.read() }.getOrNull()
+                    }
+                    sources?.let { config ->
+                        com.nuvio.tv.core.usenet.BuiltInUsenetService.restoredStream(nzbUrl, cached.streamName,
+                            cached.releaseTitle, cached.videoSize, cached.publishedAt, config,
+                            series = !contentType.equals("movie", ignoreCase = true))
+                            ?.copy(usenetSeason = cached.usenetSeason, usenetEpisode = cached.usenetEpisode)?.also { restored ->
+                            // No search lists it: its download and playback count for the indexer its link names.
+                            com.nuvio.tv.core.usenet.BuiltInUsenetService.keptLinkIndexer(nzbUrl, config)?.let { indexer ->
+                                com.nuvio.tv.core.usenet.UsenetSourceStats.get(context).remember(listOfNotNull(restored.nzbUrl),
+                                    indexer.id, com.nuvio.tv.core.usenet.contentKindOf(contentType))
+                            }
+                        }
+                    }?.takeUnless { com.nuvio.tv.core.usenet.UnplayableReleases.get(context).contains(it) }
+                }
+                if (cachedUsenet != null) {
+                    autoPlayHandledForSession = true
+                    resolvedAutoPlayTarget = true
+                    updateUiStateIfChanged { it.copy(autoPlayStream = cachedUsenet, showDirectAutoPlayOverlay = true) }
+                } else if (cached != null && cached.nzbUrl == null) {
                     autoPlayHandledForSession = true
                     resolvedAutoPlayTarget = true
                     val isCachedTorrent = cached.infoHash != null && cached.url.isNullOrBlank()
@@ -502,6 +647,7 @@ class StreamScreenViewModel @Inject constructor(
                                 contentLanguage = cached.contentLanguage ?: contentLanguage,
                                 audioDelayMs = cached.audioDelayMs,
                                 audioDelayLanguage = cached.audioDelayLanguage,
+                                clearKeys = cached.clearKeys,
                                 addonName = cached.addonName,
                                 addonLogo = cached.addonLogo,
                                 streamDescription = cached.streamDescription,
@@ -531,12 +677,20 @@ class StreamScreenViewModel @Inject constructor(
                 addonRepository.getInstalledAddons().first().enabledAddons()
             }
             val installedAddonOrder = installedAddons.map { it.displayName }
+            val usenetAddonsAbove = if (downloadMode) null else {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { usenetSourceSettings.read().addonsAbove }.getOrNull()
+                }
+            }
+            val sourceOrder = com.nuvio.tv.core.usenet.BuiltInUsenetOrder.sourceOrder(installedAddons, usenetAddonsAbove)
+            autoPlayInstalledAddonNames = installedAddonOrder.toSet()
             val directDebridSourceNames = emptyList<String>()
             val directDebridAvailable = false
-            val persistedBingeGroup = if (playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode &&
+            val persistedBingeGroup = if (!downloadMode && playerSettings.streamAutoPlayPreferBingeGroupForNextEpisode &&
                 playerSettings.streamAutoPlayReuseBingeGroup) {
                 contentId?.let { bingeGroupCacheDataStore.get(it) }
             } else null
+            currentSearchPriorityBingeGroup = persistedBingeGroup
             val persistedFilename = if (persistedBingeGroup != null) {
                 contentId?.let { bingeGroupCacheDataStore.getFilename(it) }
             } else null
@@ -545,9 +699,18 @@ class StreamScreenViewModel @Inject constructor(
             } else null
 
             fun applySuccess(addonStreamGroups: List<AddonStreams>, isAllLoaded: Boolean) {
+                val sourceGroups = if (recovering) {
+                    (_uiState.value.addonStreams + addonStreamGroups).associateBy { it.addonName }.values.toList()
+                } else addonStreamGroups
+                val visibleGroups = if (downloadMode) {
+                    sourceGroups.mapNotNull { group ->
+                        val streams = group.streams.filter(::canDownloadFromList)
+                        streams.takeIf { it.isNotEmpty() }?.let { group.copy(streams = it) }
+                    }
+                } else sourceGroups
                 val orderedAddonStreams = StreamAutoPlaySelector.orderAddonStreams(
-                    addonStreamGroups,
-                    installedAddonOrder,
+                    visibleGroups,
+                    sourceOrder,
                     preferredServerNames
                 )
 
@@ -574,8 +737,13 @@ class StreamScreenViewModel @Inject constructor(
                     }
                 }
 
-                val allStreams = mergedAddonStreams.flatMap { it.streams }
+                val allStreams = mergedAddonStreams.flattenInSearchOrder()
+                // Results-page only: no extra search, delay, or request from details.
+                prefetchTopUsenet(allStreams)
                 val availableAddons = mergedAddonStreams.map { it.addonName }
+                val unsupportedAddons = if (downloadMode) {
+                    sourceGroups.map { it.addonName }.toSet() - availableAddons.toSet()
+                } else emptySet()
 
                 // Early binge group match: if we have a persisted binge group, try to
                 // match it immediately on every emission without waiting for all addons.
@@ -629,7 +797,9 @@ class StreamScreenViewModel @Inject constructor(
                         selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
                         preferredBingeGroup = persistedBingeGroup,
                         preferBingeGroupInSelection = true,
-                        bingeGroupOnly = true
+                        bingeGroupOnly = true,
+                        qualityRules = playerSettings.streamQualityRules,
+                        lowQualityGroups = playerSettings.streamLowQualityGroups
                     )
                 } else null
 
@@ -652,19 +822,17 @@ class StreamScreenViewModel @Inject constructor(
                         selectedAddons = playerSettings.streamAutoPlaySelectedAddons,
                         selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
                         preferredBingeGroup = persistedBingeGroup,
-                        preferBingeGroupInSelection = persistedBingeGroup != null
+                        preferBingeGroupInSelection = persistedBingeGroup != null,
+                        qualityRules = playerSettings.streamQualityRules,
+                        lowQualityGroups = playerSettings.streamLowQualityGroups
                     )
                 }
                 if (selectedAutoPlayStream != null) {
                     resolvedAutoPlayTarget = true
                 }
 
-                val currentFilter = _uiState.value.selectedAddonFilter
-                val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
-                    allStreams
-                } else {
-                    allStreams.filter { it.addonName == currentFilter }
-                })
+                val currentFilter = _uiState.value.selectedAddonFilter?.takeIf { it in availableAddons }
+                val fullFiltered = viewOf(allStreams, currentFilter)
                 streamFilterFullList = fullFiltered
                 val currentPageSize = _uiState.value.filteredStreams.size
                 val isFirstLoad = currentPageSize == 0
@@ -676,14 +844,17 @@ class StreamScreenViewModel @Inject constructor(
 
                 updateUiStateIfChanged {
                     it.copy(
-                        isLoading = false,
+                        isLoading = downloadMode && allStreams.isEmpty() && !isAllLoaded,
                         addonStreams = mergedAddonStreams,
                         allStreams = allStreams,
                         filteredStreams = paginatedStreams,
+                        selectedAddonFilter = currentFilter,
                         availableAddons = availableAddons,
                         sourceChips = mergeSourceChipStatuses(
-                            existing = _uiState.value.sourceChips,
-                            succeededNames = mergedAddonStreams.map { it.addonName }
+                            existing = if (unsupportedAddons.isEmpty()) it.sourceChips else {
+                                it.sourceChips.filterNot { chip -> chip.name in unsupportedAddons }
+                            },
+                            succeededNames = availableAddons
                         ),
                         // Preserve an already-resolved stream: the post-collect
                         // "isAllLoaded=true" pass re-runs the selector with
@@ -692,7 +863,10 @@ class StreamScreenViewModel @Inject constructor(
                         // Compose observes it.
                         autoPlayStream = selectedAutoPlayStream ?: it.autoPlayStream,
                         error = null,
-                        showDirectAutoPlayOverlay = if (directAutoPlayFlowEnabledForSession || it.autoPlayPlaybackInfo != null) {
+                        // A Usenet release (a reused one) still opening behind the overlay: the
+                        // list must not show, or a press on it would open another source over it.
+                        showDirectAutoPlayOverlay = if (directAutoPlayFlowEnabledForSession || it.autoPlayPlaybackInfo != null ||
+                            streamResolutionJob?.isActive == true) {
                             true
                         } else {
                             false
@@ -703,7 +877,9 @@ class StreamScreenViewModel @Inject constructor(
             }
 
             if (shouldAttemptEmbeddedMetaStreamLookup()) {
-                getEmbeddedStreamsFromMeta()?.let { embeddedAddonStreams ->
+                getEmbeddedStreamsFromMeta()?.takeIf { group ->
+                    !downloadMode || group.streams.any(::canDownloadFromList)
+                }?.let { embeddedAddonStreams ->
                     Log.d(
                         TAG,
                         "Using embedded video streams for videoId=$videoId count=${embeddedAddonStreams.streams.size}"
@@ -771,11 +947,7 @@ class StreamScreenViewModel @Inject constructor(
                                     addonStreams.streams
                                 }
                                 val currentFilter = state.selectedAddonFilter
-                                val fullFiltered = groupStreamsByProvider(if (currentFilter == null) {
-                                    updatedAllStreams
-                                } else {
-                                    updatedAllStreams.filter { it.addonName == currentFilter }
-                                })
+                                val fullFiltered = viewOf(updatedAllStreams, currentFilter)
                                 streamFilterFullList = fullFiltered
                                 val pageEnd = state.filteredStreams.size
                                     .coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
@@ -793,19 +965,33 @@ class StreamScreenViewModel @Inject constructor(
             }
 
             val streamLoadInner = launch {
-                streamRepository.getStreamsFromAllAddons(
+                val catalogSources = streamRepository.getStreamsFromAllAddons(
                     type = contentType,
                     videoId = videoId,
                     season = season,
                     episode = episode,
                     forceRefresh = forceRefresh,
-                    priorityBingeGroup = persistedBingeGroup
-                ).collect { result ->
+                    priorityBingeGroup = persistedBingeGroup,
+                    contentId = contentId
+                )
+                // Your provider's copies are listed for downloading too; picking one hands it to the
+                // On Demand downloader, which checks provider access itself.
+                val sources = OnDemandStreams.withOnDemand(
+                    context = context,
+                    source = catalogSources,
+                    type = contentType,
+                    videoId = videoId,
+                    season = season,
+                    episode = episode,
+                    title = contentName ?: title,
+                    year = year
+                )
+                sources.collect { result ->
                     when (result) {
                         is NetworkResult.Success -> {
                             lastSuccessData = result.data
                             applySuccess(result.data, isAllLoaded = false)
-                            launchDirectDebridPreparationIfNeeded(result.data)
+                            if (!downloadMode) launchDirectDebridPreparationIfNeeded(result.data)
 
                             if (autoSelectTriggered || resolvedAutoPlayTarget || autoPlayHandledForSession) {
                                 // Already resolved — nothing more to do.
@@ -844,9 +1030,9 @@ class StreamScreenViewModel @Inject constructor(
                                 // match is found we can start playback immediately
                                 // without waiting for the full timeout.
                                 val orderedStreams = StreamAutoPlaySelector.orderAddonStreams(
-                                    result.data, installedAddonOrder, preferredServerNames
+                                    result.data, sourceOrder, preferredServerNames
                                 )
-                                val allStreams = orderedStreams.flatMap { it.streams }
+                                val allStreams = orderedStreams.flattenInSearchOrder()
                                 val earlyMatch = StreamAutoPlaySelector.selectAutoPlayStream(
                                     streams = allStreams,
                                     mode = playerSettings.streamAutoPlayMode,
@@ -857,7 +1043,9 @@ class StreamScreenViewModel @Inject constructor(
                                     selectedPlugins = playerSettings.streamAutoPlaySelectedPlugins,
                                     preferredBingeGroup = persistedBingeGroup,
                                     preferBingeGroupInSelection = true,
-                                    bingeGroupOnly = true
+                                    bingeGroupOnly = true,
+                                    qualityRules = playerSettings.streamQualityRules,
+                                    lowQualityGroups = playerSettings.streamLowQualityGroups
                                 )
                                 if (earlyMatch != null) {
                                     resolvedAutoPlayTarget = true
@@ -904,7 +1092,9 @@ class StreamScreenViewModel @Inject constructor(
                     autoSelectTriggered = true
                     lastSuccessData?.let { applySuccess(it, isAllLoaded = true) }
                 }
+                if (downloadMode) updateUiStateIfChanged { it.copy(isLoading = false) }
                 markRemainingSourceChipsAsError()
+                noteOnDemandOnly(lastSuccessData)
                 if (directAutoPlayFlowEnabledForSession && !resolvedAutoPlayTarget) {
                     directAutoPlayFlowEnabledForSession = false
                     // All addons finished with no instant stream to auto-play: drop the loader and
@@ -922,6 +1112,8 @@ class StreamScreenViewModel @Inject constructor(
                 }
             }
 
+            streamLoadInner.invokeOnCompletion { collectionCompleted.complete(Unit) }
+
             // Timeout semantics:
             // - 0 (instant): timeoutElapsed immediately, first addon response
             //   triggers auto-select; if no match -> dismiss overlay at once.
@@ -931,13 +1123,13 @@ class StreamScreenViewModel @Inject constructor(
             //   is found use it immediately; otherwise keep waiting until all
             //   addons finish or the hard timeout (60s) forces a fallback.
             val timeoutMs = playerSettings.streamAutoPlayTimeoutSeconds * 1_000L
-            if (PlayerSettings.isBoundedTimeout(playerSettings.streamAutoPlayTimeoutSeconds)) {
+            if (!downloadMode && PlayerSettings.isBoundedTimeout(playerSettings.streamAutoPlayTimeoutSeconds)) {
                 delay(timeoutMs)
             }
             timeoutElapsed = true
             val directDebridLoadedByTimeout = !directDebridAvailable ||
                 lastSuccessData?.any { it.addonName in directDebridSourceNames } == true
-            if (!autoSelectTriggered && lastSuccessData != null && directDebridLoadedByTimeout) {
+            if (!downloadMode && !autoSelectTriggered && lastSuccessData != null && directDebridLoadedByTimeout) {
                 applySuccess(lastSuccessData, isAllLoaded = true)
                 if (resolvedAutoPlayTarget) {
                     autoSelectTriggered = true
@@ -1033,6 +1225,11 @@ class StreamScreenViewModel @Inject constructor(
             // would block resumption on return.
             ensureActive()
             streamLoadCompleted = true
+            // A recovery can precede a slow request's failure. Recheck when that old run ends.
+            recoverSourcesAfterNetwork()
+        }.also { outer ->
+            // Also release waiters for embedded sources, failed setup, or a cancelled load.
+            outer.invokeOnCompletion { collectionCompleted.complete(Unit) }
         }
     }
 
@@ -1120,7 +1317,6 @@ class StreamScreenViewModel @Inject constructor(
         existing: List<SourceChipItem>,
         succeededNames: List<String>
     ): List<SourceChipItem> {
-        if (succeededNames.isEmpty()) return existing
         if (existing.isEmpty()) {
             return succeededNames.distinct().map { name ->
                 SourceChipItem(name = name, status = SourceChipStatus.SUCCESS)
@@ -1128,9 +1324,9 @@ class StreamScreenViewModel @Inject constructor(
         }
 
         val successSet = succeededNames.toSet()
-        val updated = existing.map { chip ->
-            if (chip.name in successSet) chip.copy(status = SourceChipStatus.SUCCESS) else chip
-        }.toMutableList()
+        val updated = existing.filter { it.status != SourceChipStatus.SUCCESS || it.name in successSet }
+            .map { chip -> if (chip.name in successSet) chip.copy(status = SourceChipStatus.SUCCESS) else chip }
+            .toMutableList()
 
         val knownNames = updated.map { it.name }.toSet()
         succeededNames.forEach { name ->
@@ -1139,6 +1335,34 @@ class StreamScreenViewModel @Inject constructor(
             }
         }
         return updated
+    }
+
+    /**
+     * Your add-ons didn't answer (often a VPN address they refuse or limit for a moment), so the list
+     * holds only On Demand copies. Say so instead of looking like a normal result, try the add-ons
+     * once more after a short pause, and leave Refresh for later tries.
+     */
+    private fun noteOnDemandOnly(data: List<AddonStreams>?) {
+        val onlyOnDemand = !data.isNullOrEmpty() && data.all { it.addonName == OnDemandStreams.GROUP_NAME }
+        val sourcesFailed = _uiState.value.sourceChips.any {
+            it.status == SourceChipStatus.ERROR && it.name != OnDemandStreams.GROUP_NAME
+        }
+        if (!onlyOnDemand || !sourcesFailed) {
+            updateUiStateIfChanged { if (it.sourceNotice == null) it else it.copy(sourceNotice = null) }
+            return
+        }
+        if (onDemandOnlyRetried) {
+            updateUiStateIfChanged { it.copy(sourceNotice = R.string.stream_notice_addons_failed) }
+            return
+        }
+        onDemandOnlyRetried = true
+        updateUiStateIfChanged { it.copy(sourceNotice = R.string.stream_notice_addons_retrying) }
+        val request = streamLoadRequestId
+        onDemandOnlyRetryJob = viewModelScope.launch {
+            delay(3_000L)
+            // Only the add-ons that failed are asked again; what's listed stays, nothing auto-plays.
+            if (request == streamLoadRequestId && hostInForeground.value) loadStreams(recovering = true)
+        }
     }
 
     private fun markRemainingSourceChipsAsError() {
@@ -1269,17 +1493,29 @@ class StreamScreenViewModel @Inject constructor(
         return parseRuntimeMinutes(meta.runtime)
     }
 
+    private fun arrangeUsenetOutcomes(unplayable: com.nuvio.tv.core.usenet.UnplayableReleases) {
+        val availableFirst = usenetSourceSettings.read().availableFirst
+        updateUiStateIfChanged { state ->
+            val groups = com.nuvio.tv.core.usenet.BuiltInUsenetService.arrangeOutcomes(state.addonStreams, unplayable::contains,
+                unplayable::played, availableFirst, unplayable::sibling)
+            if (groups == state.addonStreams) return@updateUiStateIfChanged state
+            val allStreams = groups.flattenInSearchOrder()
+            val fullFiltered = state.selectedAddonFilter?.let { filter -> allStreams.filter { it.addonGroupName == filter } } ?: allStreams
+            streamFilterFullList = fullFiltered
+            val pageEnd = state.filteredStreams.size.coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(fullFiltered.size))
+                .coerceAtMost(fullFiltered.size)
+            state.copy(addonStreams = groups, allStreams = allStreams,
+                filteredStreams = if (pageEnd >= fullFiltered.size) fullFiltered else fullFiltered.subList(0, pageEnd))
+        }
+    }
+
     private fun filterByAddon(addonName: String?) {
         streamFilterExpandJob?.cancel()
         updateUiStateIfChanged { state ->
             if (state.selectedAddonFilter == addonName) {
                 return@updateUiStateIfChanged state
             }
-            val fullFiltered = groupStreamsByProvider(if (addonName == null) {
-                state.allStreams
-            } else {
-                state.allStreams.filter { it.addonName == addonName }
-            })
+            val fullFiltered = viewOf(state.allStreams, addonName)
             streamFilterFullList = fullFiltered
             val paginatedStreams = if (fullFiltered.size > STREAM_FILTER_PAGE_SIZE) {
                 fullFiltered.subList(0, STREAM_FILTER_PAGE_SIZE)
@@ -1293,6 +1529,42 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
+    /**
+     * The links of one view (All, or one source). With Best quality first they're ranked by the order worked
+     * out for every link; while that order is being worked out (off the main thread), links keep their source order.
+     */
+    private fun viewOf(all: List<Stream>, addonName: String?): List<Stream> {
+        val chosen = if (addonName == null) all else all.filter { it.addonGroupName == addonName }
+        if (!listSortBestFirst || all.isEmpty()) return groupStreamsByProvider(chosen)
+        val order = listOrder
+        if (order == null || !order.covers(all)) scheduleListOrder(all)
+        return order?.takeIf { it.covers(chosen) }?.apply(chosen) ?: groupStreamsByProvider(chosen)
+    }
+
+    private fun scheduleListOrder(all: List<Stream>) {
+        synchronized(listOrderLock) {
+            listOrderJob?.cancel()
+            listOrderJob = viewModelScope.launch(kotlinx.coroutines.Dispatchers.Default) {
+                delay(150) // links arrive in bursts: rank once they settle
+                val order = com.nuvio.tv.core.player.StreamListOrder.of(all, listQualityRules, listLowQuality) { it.badgeMergeKey() }
+                ensureActive()
+                listOrder = order
+                updateUiStateIfChanged { state ->
+                    if (!order.covers(state.allStreams)) return@updateUiStateIfChanged state
+                    val full = order.apply(
+                        state.selectedAddonFilter?.let { name -> state.allStreams.filter { it.addonGroupName == name } }
+                            ?: state.allStreams
+                    )
+                    streamFilterFullList = full
+                    val pageEnd = state.filteredStreams.size
+                        .coerceAtLeast(STREAM_FILTER_PAGE_SIZE.coerceAtMost(full.size))
+                        .coerceAtMost(full.size)
+                    state.copy(filteredStreams = if (pageEnd >= full.size) full else full.subList(0, pageEnd))
+                }
+            }
+        }
+    }
+
     fun expandFilteredStreamsIfNeeded() {
         val current = _uiState.value.filteredStreams
         val full = streamFilterFullList
@@ -1303,7 +1575,141 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
-    suspend fun resolveStreamForPlayback(stream: Stream, saveLastLink: Boolean = true): StreamPlaybackInfo? {
+    private var streamResolutionJob: Job? = null
+    private var usenetPlayerLaunchJob: Job? = null
+    private val pendingUsenetPlayback = com.nuvio.tv.core.usenet.PendingUsenetPlayback { url ->
+        com.nuvio.tv.core.player.StreamFallbackHandoff.take(streamCacheKey, playbackProfileId, url)
+        com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.release(url)
+    }
+
+    fun abandonPendingUsenetPlayback() = pendingUsenetPlayback.release()
+
+    suspend fun resolveStreamForPlayback(
+        stream: Stream,
+        saveLastLink: Boolean = true,
+        progressPercent: Double = 0.0
+    ): StreamPlaybackInfo? {
+        usenetPlayerLaunchJob?.cancel()
+        usenetPlayerLaunchJob = null
+        abandonPendingUsenetPlayback()
+        // The question is part of choosing a source, not of resolving it. Ask for every source
+        // that will play in Nuvio, before the resolver can put a loading overlay on screen.
+        if (!stream.isExternal()) {
+            preparePlaybackForStream(progressPercent)
+        }
+        if (!stream.isUsenet()) {
+            // Normal HTTP/debrid/torrent selections never enter the Usenet fallback queue.
+            streamResolutionJob?.cancel()
+            streamResolutionJob = null
+            return resolveForPlayback(stream, saveLastLink) { failure ->
+                showDirectDebridPlaybackError(failure.message, failure.refreshStreams)
+            }
+        }
+        val selectionJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+        if (streamResolutionJob !== selectionJob) streamResolutionJob?.cancel()
+        streamResolutionJob = selectionJob
+        val session = com.nuvio.tv.core.player.StreamFallbackSession(
+            stream, _uiState.value.filteredStreams.ifEmpty { _uiState.value.allStreams },
+            maxAttempts = com.nuvio.tv.core.usenet.UsenetSettings.read(context).fallbackMaxAttempts,
+            isEnabled = { com.nuvio.tv.core.usenet.UsenetSettings.read(context).fallbackEnabled },
+            isUnplayable = { com.nuvio.tv.core.usenet.UnplayableReleases.get(context).contains(it) },
+            messages = com.nuvio.tv.core.player.streamFallbackMessages(context)
+        )
+        var candidate: Stream? = stream
+        var pendingResolutionError: String? = null
+        try {
+            while (candidate != null) {
+                val selectedCandidate = candidate
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (session.attempts > 0) {
+                    updateUiStateIfChanged {
+                        it.copy(
+                            showDirectAutoPlayOverlay = true,
+                            directAutoPlayMessage = com.nuvio.tv.core.player.nextStreamMessage(
+                                context, session.attempts, session.lastFailureReason
+                            ),
+                            playbackErrorMessage = null
+                        )
+                    }
+                }
+                val result = try {
+                    session.prepareCandidate(selectedCandidate) {
+                        resolveForPlayback(
+                            selectedCandidate, saveLastLink, session.attempts, session.lastFailureReason,
+                            onUsenetFailure = { pendingResolutionError = it }
+                        ) { failure -> showDirectDebridPlaybackError(failure.message, failure.refreshStreams) }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    pendingResolutionError = error.message
+                    null
+                }
+                if (result != null) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (session.attempts > 0 && !session.enabled) break
+                    session.resolved(selectedCandidate.copy(url = result.url, nzbUrl = null, servers = null))
+                    com.nuvio.tv.core.player.StreamFallbackHandoff.put(
+                        streamCacheKey, playbackProfileId, playbackUrlFor(result), session
+                    )
+                    // Auto-play keeps its cover until the player opens: the list must not flash
+                    // while the link is saved.
+                    releaseResolveOverlay()
+                    return result
+                }
+                candidate = session.next()
+            }
+        } finally {
+            if (streamResolutionJob === selectionJob) streamResolutionJob = null
+        }
+        showDirectDebridPlaybackError(
+            session.failureMessage ?: pendingResolutionError ?: context.getString(R.string.player_stream_fallback_exhausted),
+            refreshStreams = false
+        )
+        return null
+    }
+
+    /**
+     * Resolves [stream] for playback. A debrid result that cannot be played goes to [onDebridFailure]
+     * instead of being shown, so the auto-play fallback can try another source before showing it.
+     * A Usenet stream is opened by the engine; its failure goes to [onUsenetFailure] and is thrown.
+     */
+    private suspend fun resolveForPlayback(
+        stream: Stream,
+        saveLastLink: Boolean,
+        fallbackAttempt: Int = 0,
+        fallbackReason: String? = null,
+        onUsenetFailure: (String) -> Unit = {},
+        onDebridFailure: (DebridResolveFailure) -> Unit
+    ): StreamPlaybackInfo? {
+        usenetSelectionStarted = true
+        if (!stream.isUsenet()) com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.cancelPrefetch(usenetPrefetchOwner)
+        if (stream.isUsenet()) {
+            val showLoadingStatus = playerSettingsDataStore.playerSettings.first().showPlayerLoadingStatus
+            updateUiStateIfChanged {
+                it.copy(
+                    showDirectAutoPlayOverlay = true,
+                    directAutoPlayMessage = when {
+                        fallbackAttempt > 0 -> com.nuvio.tv.core.player.nextStreamMessage(context, fallbackAttempt, fallbackReason)
+                        showLoadingStatus -> context.getString(R.string.usenet_opening)
+                        else -> null
+                    },
+                    playbackErrorMessage = null
+                )
+            }
+            return try {
+                val resolved = com.nuvio.tv.core.usenet.UsenetSidecar.get(context).resolve(stream, season, episode, playbackProfileId)
+                pendingUsenetPlayback.replace(requireNotNull(resolved.url))
+                releaseResolveOverlay()
+                // The session link ends with its session: the release itself is kept for reuse.
+                getStreamForPlayback(resolved, saveLastLink = false).also { if (saveLastLink) saveUsenetLastLink(stream) }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e
+            } catch (e: Exception) {
+                usenetSelectionStarted = false
+                onUsenetFailure(e.message ?: context.getString(R.string.usenet_failed))
+                throw e
+            }
+        }
         stream.serverTarget?.let { target -> return prepareServerStream(stream, target) }
         if (stream.youTubeIdToResolve() != null) {
             return resolveYouTubeStreamForPlayback(stream)
@@ -1336,18 +1742,7 @@ class StreamScreenViewModel @Inject constructor(
 
         return when (result) {
             is DirectDebridResolveResult.Success -> {
-                if (!_uiState.value.isDirectAutoPlayFlow) {
-                    updateUiStateIfChanged {
-                        it.copy(
-                            showDirectAutoPlayOverlay = false,
-                            directAutoPlayMessage = null
-                        )
-                    }
-                } else {
-                    updateUiStateIfChanged {
-                        it.copy(directAutoPlayMessage = null)
-                    }
-                }
+                releaseResolveOverlay()
                 cancelStreamsLoad()
                 val resolved = basePlaybackInfo.copy(
                     url = result.url,
@@ -1383,22 +1778,89 @@ class StreamScreenViewModel @Inject constructor(
                 resolved
             }
             DirectDebridResolveResult.MissingApiKey -> {
-                showDirectDebridPlaybackError(context.getString(R.string.debrid_missing_api_key), refreshStreams = false)
+                onDebridFailure(DebridResolveFailure(context.getString(R.string.debrid_missing_api_key), refreshStreams = false))
                 null
             }
             DirectDebridResolveResult.NotCached -> {
-                showDirectDebridPlaybackError(context.getString(R.string.debrid_not_cached), refreshStreams = false)
+                onDebridFailure(DebridResolveFailure(context.getString(R.string.debrid_not_cached), refreshStreams = false))
                 null
             }
             DirectDebridResolveResult.Stale -> {
-                showDirectDebridPlaybackError(context.getString(R.string.debrid_stale_stream), refreshStreams = true)
+                onDebridFailure(DebridResolveFailure(context.getString(R.string.debrid_stale_stream), refreshStreams = true))
                 null
             }
             DirectDebridResolveResult.Error -> {
-                showDirectDebridPlaybackError(context.getString(R.string.debrid_resolution_failed), refreshStreams = false)
+                onDebridFailure(DebridResolveFailure(context.getString(R.string.debrid_resolution_failed), refreshStreams = false))
                 null
             }
         }
+    }
+
+    /**
+     * Resolves the stream auto source selection picked, falling back past a debrid result that
+     * cannot be played.
+     *
+     * An expired result, one no longer cached or a failed resolve used to end the auto-play here and
+     * show the list. With falling back to the next matching source on, the next stream the selection
+     * would pick is resolved instead, up to the configured number of further sources, the way the
+     * player falls back when a source fails to start. Only the last failure is shown. The sources
+     * tried here are handed to the player, so its own fallback skips them and the count covers both.
+     */
+    suspend fun resolveAutoPlayStreamForPlayback(stream: Stream, progressPercent: Double = 0.0): StreamPlaybackInfo? {
+        val settings = playerSettingsDataStore.playerSettings.first()
+        // Usenet keeps its own fallback to the next Usenet results.
+        if (!settings.streamAutoPlayFallbackActive || stream.isUsenet()) {
+            return resolveStreamForPlayback(stream, progressPercent = progressPercent)
+        }
+        if (!stream.isExternal()) {
+            preparePlaybackForStream(progressPercent)
+        }
+        val run = resolveWithSourceFallback<StreamPlaybackInfo, DebridResolveFailure>(
+            first = stream,
+            maxSources = settings.streamAutoPlayFallbackMaxSources,
+            resolve = { candidate ->
+                var failure: DebridResolveFailure? = null
+                // A Usenet source goes through the Usenet fallback, which shows its own failure.
+                val playbackInfo = if (candidate.isUsenet()) {
+                    resolveStreamForPlayback(candidate, progressPercent = progressPercent)
+                } else {
+                    resolveForPlayback(candidate, saveLastLink = true) { failure = it }
+                }
+                when {
+                    playbackInfo != null -> AutoPlayResolveAttempt.Resolved(playbackInfo)
+                    // A failure other than a debrid one was already shown where it happened.
+                    else -> failure?.let { AutoPlayResolveAttempt.Failed(it) } ?: AutoPlayResolveAttempt.Ended
+                }
+            },
+            nextCandidate = { failed, triedKeys ->
+                nextSourceFallbackCandidate(
+                    streams = _uiState.value.allStreams,
+                    settings = settings,
+                    installedAddonNames = autoPlayInstalledAddonNames,
+                    triedKeys = triedKeys,
+                    failedAddonName = failed.addonName,
+                    failedInfoHash = failed.getEffectiveInfoHash()
+                )?.also { next ->
+                    Log.i(
+                        TAG,
+                        "Auto-selected source from ${failed.addonName} could not be resolved, " +
+                            "falling back to ${next.name ?: next.addonName} from ${next.addonName}"
+                    )
+                }
+            }
+        )
+        val playbackInfo = run.resolved
+        if (playbackInfo == null) {
+            run.failure?.let { failure -> showDirectDebridPlaybackError(failure.message, failure.refreshStreams) }
+            return null
+        }
+        // A source that needs no debrid resolve does not take down what a failed one showed.
+        if (run.attempts > 0) releaseResolveOverlay()
+        SourceFallbackHandoff.set(
+            url = playbackUrlFor(playbackInfo),
+            triedSources = SourceFallbackHandoff.TriedSources(keys = run.triedKeys, attempts = run.attempts)
+        )
+        return playbackInfo
     }
 
     private suspend fun prepareServerStream(stream: Stream, target: ServerPlaybackTarget): StreamPlaybackInfo? {
@@ -1416,12 +1878,13 @@ class StreamScreenViewModel @Inject constructor(
             }
             return null
         }
-        StreamSidecarSubtitles.set(session.url, session.subtitles + stream.subtitles)
-        return getStreamForPlayback(stream).copy(
+        val playbackInfo = getStreamForPlayback(stream).copy(
             url = session.url,
             headers = session.headers.takeIf { it.isNotEmpty() },
             isServerStream = true
         )
+        StreamSidecarSubtitles.set(session.url, session.subtitles + stream.subtitles)
+        return playbackInfo
     }
 
     private suspend fun resolveYouTubeStreamForPlayback(stream: Stream): StreamPlaybackInfo? {
@@ -1464,11 +1927,33 @@ class StreamScreenViewModel @Inject constructor(
         updateUiStateIfChanged { it.copy(playbackErrorMessage = null) }
     }
 
+    /**
+     * Lets a tracker ask its pre-play question while the source is still on screen. This is a read
+     * only preparation; the player owns the actual start and the answer is kept for its stop.
+     */
+    suspend fun preparePlayback(playbackInfo: StreamPlaybackInfo, progressPercent: Double) {
+        val item = buildScrobbleItem(playbackInfo) ?: return
+        trackingScrobbleCoordinator.preparePlayback(item, progressPercent)
+    }
+
+    /**
+     * Asks the pre-play question before a debrid resolve can put a resolving overlay on screen.
+     * The source metadata is already in the screen's saved state; the resolved URL is irrelevant
+     * to whether a rewatch should be offered, and building the item must not cancel stream loads.
+     */
+    suspend fun preparePlaybackForStream(progressPercent: Double) {
+        val item = buildCurrentMediaScrobbleItem() ?: return
+        trackingScrobbleCoordinator.preparePlayback(item, progressPercent)
+    }
+
     fun rememberPlayedPlugin(bingeGroup: String?) {
         pluginManager.recordPluginProviderPlay(bingeGroup)
     }
 
-    fun onInternalPlayerLaunching() {
+    fun onInternalPlayerLaunching(playbackInfo: StreamPlaybackInfo) {
+        pendingUsenetPlayback.handoff(playbackInfo.url)
+        usenetSelectionStarted = true
+        com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.cancelPrefetch(usenetPrefetchOwner)
         streamRepository.setLocalPluginSearchPaused(true)
         updateUiStateIfChanged {
             it.copy(showDirectAutoPlayOverlay = false, directAutoPlayMessage = null)
@@ -1504,7 +1989,25 @@ class StreamScreenViewModel @Inject constructor(
     private val hostInForeground = MutableStateFlow(true)
 
     fun onHostStopped() {
+        usenetPlayerLaunchJob?.cancel()
+        usenetPlayerLaunchJob = null
+        abandonPendingUsenetPlayback()
+        if (streamResolutionJob?.isActive == true) {
+            streamResolutionJob?.cancel()
+            streamResolutionJob = null
+            updateUiStateIfChanged { it.copy(showDirectAutoPlayOverlay = false, directAutoPlayMessage = null) }
+        }
         hostInForeground.value = false
+        com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.cancelPrefetch(usenetPrefetchOwner)
+    }
+
+    private fun prefetchTopUsenet(streams: List<Stream> = _uiState.value.allStreams) {
+        if (downloadMode || usenetSelectionStarted || !hostInForeground.value) return
+        streams.firstOrNull { it.isUsenet() }?.let {
+            val sidecar = com.nuvio.tv.core.usenet.UsenetSidecar.get(context)
+            sidecar.prewarmForSources()
+            sidecar.prefetch(usenetPrefetchOwner, it, season, episode, playbackProfileId)
+        }
     }
     private var externalOverlayHideJob: kotlinx.coroutines.Job? = null
 
@@ -1521,6 +2024,8 @@ class StreamScreenViewModel @Inject constructor(
             torrentService.stopStream()
             isTorrentStreamStarted = false
         }
+        // Like the torrent above: otherwise the engine keeps the session's memory and connections.
+        pendingUsenetPlayback.externalPlayerReturned()
         if (com.nuvio.tv.core.player.ZidooPlayerMonitor.isZidooDevice()) {
             externalPlaybackTracker.dismissOverlayOnly()
         } else {
@@ -1545,7 +2050,24 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
+    /** Takes down what a debrid or Usenet resolve put on screen, keeping the direct auto-play cover itself. */
+    private fun releaseResolveOverlay() {
+        if (!_uiState.value.isDirectAutoPlayFlow) {
+            updateUiStateIfChanged {
+                it.copy(
+                    showDirectAutoPlayOverlay = false,
+                    directAutoPlayMessage = null
+                )
+            }
+        } else {
+            updateUiStateIfChanged {
+                it.copy(directAutoPlayMessage = null)
+            }
+        }
+    }
+
     private fun showDirectDebridPlaybackError(message: String, refreshStreams: Boolean) {
+        abandonPendingUsenetPlayback()
         directAutoPlayFlowEnabledForSession = false
         updateUiStateIfChanged {
             it.copy(
@@ -1598,7 +2120,9 @@ class StreamScreenViewModel @Inject constructor(
             sources = stream.sources,
             contentLanguage = contentLanguage,
             audioDelayMs = stream.behaviorHints?.audioDelayMs,
-            audioDelayLanguage = stream.behaviorHints?.audioDelayLanguage
+            audioDelayLanguage = stream.behaviorHints?.audioDelayLanguage,
+            clearKeys = stream.behaviorHints?.clearKeys,
+            streamType = stream.declaredType
         )
         StreamSidecarSubtitles.set(playbackUrlFor(playbackInfo), stream.subtitles)
 
@@ -1620,6 +2144,7 @@ class StreamScreenViewModel @Inject constructor(
                     year = year,
                     audioDelayMs = playbackInfo.audioDelayMs,
                     audioDelayLanguage = playbackInfo.audioDelayLanguage,
+                    clearKeys = playbackInfo.clearKeys,
                     addonName = playbackInfo.addonName,
                     addonLogo = playbackInfo.addonLogo,
                     streamDescription = playbackInfo.streamDescription
@@ -1627,6 +2152,33 @@ class StreamScreenViewModel @Inject constructor(
             }
         }
         return playbackInfo
+    }
+
+    /** Only built-in releases: their providers are rebuilt from today's settings when reused. */
+    private fun saveUsenetLastLink(stream: Stream) {
+        val nzbUrl = stream.nzbUrl ?: return
+        if (stream.builtInUsenetRank == null) return
+        pendingCacheSaveJob = viewModelScope.launch {
+            // The link cache is not encrypted: the link is kept without its indexer's API key.
+            // Without the sources to find the key in it, the link is not kept at all.
+            val sources = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { usenetSourceSettings.read() }.getOrNull()
+            } ?: return@launch
+            streamLinkCacheDataStore.save(
+                contentKey = streamCacheKey,
+                url = "",
+                streamName = stream.name ?: stream.addonName,
+                headers = null,
+                videoSize = stream.behaviorHints?.videoSize,
+                contentLanguage = contentLanguage,
+                year = year,
+                nzbUrl = com.nuvio.tv.core.usenet.BuiltInUsenetService.withoutApiKeys(nzbUrl, sources),
+                releaseTitle = stream.title,
+                publishedAt = stream.publishedAt,
+                usenetSeason = stream.usenetSeason,
+                usenetEpisode = stream.usenetEpisode
+            )
+        }
     }
 
     suspend fun awaitStreamLinkCacheSave() {
@@ -1649,6 +2201,11 @@ class StreamScreenViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        usenetPlayerLaunchJob?.cancel()
+        abandonPendingUsenetPlayback()
+        pendingUsenetPlayback.externalPlayerReturned()
+        streamResolutionJob?.cancel()
+        com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.cancelPrefetch(usenetPrefetchOwner)
         super.onCleared()
         if (isTorrentStreamStarted && !externalPlaybackTracker.isOwningTorrentStream) {
             torrentService.stopStream()
@@ -1699,6 +2256,32 @@ class StreamScreenViewModel @Inject constructor(
         autoLaunch: Boolean = false,
         context: android.content.Context
     ) {
+        val usenet = com.nuvio.tv.core.usenet.UsenetSidecar.isSessionUrl(url)
+        val launchJob = kotlinx.coroutines.currentCoroutineContext()[Job]
+        if (usenet) usenetPlayerLaunchJob = launchJob
+        try {
+            launchExternalPlayerPrepared(playbackInfo, url, resumePositionMs, startFromBeginning, autoLaunch, context)
+        } finally {
+            if (usenet && usenetPlayerLaunchJob === launchJob) usenetPlayerLaunchJob = null
+            // After a successful launch handoff this is a no-op. Otherwise an
+            // exception/cancellation during subtitle or resume preparation must
+            // release the session that never reached a player.
+            if (usenet) pendingUsenetPlayback.release(url)
+        }
+    }
+
+    private suspend fun launchExternalPlayerPrepared(
+        playbackInfo: StreamPlaybackInfo,
+        url: String,
+        resumePositionMs: Long,
+        startFromBeginning: Boolean,
+        autoLaunch: Boolean,
+        context: android.content.Context
+    ) {
+        /*
+         * The question is asked from the selected source before resolve; this path only launches
+         * the player after that answer. Do not ask again here.
+         */
         streamRepository.setLocalPluginSearchPaused(true)
         externalOverlayHideJob?.cancel()
         // Preserve the current message; blanking it made the card's Crossfade flash
@@ -1915,9 +2498,16 @@ class StreamScreenViewModel @Inject constructor(
                 ownsTorrentStream = isTorrentStreamStarted,
                 context = context
             )
-            if (launched) rememberPlayedPlugin(playbackInfo.bingeGroup)
+            if (launched) {
+                rememberPlayedPlugin(playbackInfo.bingeGroup)
+                // The external player cannot close the Usenet session; stopExternalPlayerTracking does.
+                pendingUsenetPlayback.handoffExternal(playbackInfo.url)
+            }
         } finally {
-            if (!launched) abortExternalHandoff()
+            if (!launched) {
+                pendingUsenetPlayback.release(playbackInfo.url)
+                abortExternalHandoff()
+            }
         }
     }
 
@@ -2019,7 +2609,10 @@ class StreamScreenViewModel @Inject constructor(
                     )
                 }
                 // Download subtitle files to local cache and convert to content:// URIs
-                subtitleFileCache.cacheSubtitles(inputs)
+                subtitleFileCache.cacheSubtitles(
+                    inputs,
+                    episode?.let { com.nuvio.tv.core.player.SubtitleEpisode(season = season, episode = it) },
+                )
             }
         } catch (cancellation: CancellationException) {
             throw cancellation
@@ -2029,74 +2622,61 @@ class StreamScreenViewModel @Inject constructor(
         }
     }
 
-    /**
-     * Save watch progress returned by an external player.
-     * Called when the external player returns position/duration data via ActivityResult.
-     *
-     * Sends both scrobbleStart + scrobbleStop to Trakt so the playback session is properly
-     * recorded (Trakt requires an active session before stop will persist progress).
-     */
-    fun saveExternalPlayerProgress(
-        playbackInfo: StreamPlaybackInfo,
-        positionMs: Long,
-        durationMs: Long?
-    ) {
-        val contentId = playbackInfo.contentId ?: return
-        val videoId = playbackInfo.videoId ?: contentId
-        val effectiveDuration = durationMs ?: 0L
-
-        viewModelScope.launch {
-            val progress = WatchProgress(
-                contentId = contentId,
-                contentType = playbackInfo.contentType ?: "movie",
-                name = playbackInfo.contentName ?: playbackInfo.title,
-                poster = playbackInfo.poster,
-                backdrop = playbackInfo.backdrop,
-                logo = playbackInfo.logo,
-                videoId = videoId,
-                season = playbackInfo.season,
-                episode = playbackInfo.episode,
-                episodeTitle = playbackInfo.episodeTitle,
-                position = positionMs,
-                duration = effectiveDuration,
-                lastWatched = System.currentTimeMillis()
-            )
-            Log.d(TAG, "Saving external player progress: pos=${positionMs}ms, dur=${effectiveDuration}ms, " +
-                "content=$contentId, video=$videoId")
-            watchProgressRepository.saveProgress(progress, playbackInfo.profileId)
-
-            val progressPercent = if (effectiveDuration > 0L) {
-                (positionMs.toFloat() / effectiveDuration.toFloat() * 100f).coerceIn(0f, 100f)
-            } else {
-                0f
-            }
-            if (progressPercent > 0f) {
-                val scrobbleItem = buildScrobbleItem(playbackInfo)
-                if (scrobbleItem != null) {
-                    trackingScrobbleCoordinator.scrobble(
-                        TrackingScrobbleAction.START,
-                        TrackingScrobbleEvent(scrobbleItem, 0.0)
-                    )
-                    trackingScrobbleCoordinator.scrobble(
-                        TrackingScrobbleAction.STOP,
-                        TrackingScrobbleEvent(scrobbleItem, progressPercent.toDouble())
-                    )
-                }
-            }
-        }
-    }
-
-    private fun buildScrobbleItem(playbackInfo: StreamPlaybackInfo): TrackingMediaReference? {
-        val rawContentId = playbackInfo.contentId ?: return null
-        val reference = buildTrackingMediaReference(
-            contentType = playbackInfo.contentType ?: "movie",
-            parentMetaId = rawContentId,
+    private fun buildScrobbleItem(playbackInfo: StreamPlaybackInfo): TrackingMediaReference? =
+        buildScrobbleItem(
+            contentId = playbackInfo.contentId,
+            contentType = playbackInfo.contentType,
             videoId = playbackInfo.videoId,
             title = playbackInfo.contentName ?: playbackInfo.title,
             releaseInfo = playbackInfo.year,
             seasonNumber = playbackInfo.season,
             episodeNumber = playbackInfo.episode,
             episodeTitle = playbackInfo.episodeTitle
+        )
+
+    /**
+     * Builds the tracking item from the screen's own metadata, without touching the stream loader.
+     *
+     * The selected source does not change the item: the player already resolved the same fields
+     * from the saved state when it built its own scrobble. The question only needs that item, so it
+     * must not call `getStreamForPlayback`, which cancels the current stream and badge loads.
+     */
+    private fun buildCurrentMediaScrobbleItem(): TrackingMediaReference? =
+        buildScrobbleItem(
+            contentId = contentId ?: videoId.substringBefore(":"),
+            contentType = contentType,
+            videoId = videoId,
+            title = contentName ?: title,
+            releaseInfo = year,
+            seasonNumber = season,
+            episodeNumber = episode,
+            episodeTitle = episodeName
+        )
+
+    /**
+     * The single item builder shared by the pre-play question and the player paths, so the two
+     * cannot disagree about the series, episode, or external ids the grant is keyed by.
+     */
+    private fun buildScrobbleItem(
+        contentId: String?,
+        contentType: String?,
+        videoId: String?,
+        title: String?,
+        releaseInfo: String?,
+        seasonNumber: Int?,
+        episodeNumber: Int?,
+        episodeTitle: String?
+    ): TrackingMediaReference? {
+        val rawContentId = contentId ?: return null
+        val reference = buildTrackingMediaReference(
+            contentType = contentType ?: "movie",
+            parentMetaId = rawContentId,
+            videoId = videoId,
+            title = title,
+            releaseInfo = releaseInfo,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber,
+            episodeTitle = episodeTitle
         )
         return reference.takeIf { media ->
             media.hasResolvableIdentity &&
@@ -2157,10 +2737,19 @@ data class StreamPlaybackInfo(
     val contentLanguage: String? = null,
     val audioDelayMs: Int? = null,
     val audioDelayLanguage: String? = null,
+    /** ClearKey DRM pairs: only the internal player can be handed them. */
+    val clearKeys: String? = null,
     val isServerStream: Boolean = false,
     /** The link was taken from the reuse-last-link cache, not picked fresh from add-ons. */
-    val fromLinkCache: Boolean = false
-)
+    val fromLinkCache: Boolean = false,
+    val streamType: String? = null
+) {
+    /** A media server link or ClearKey keys cannot be handed to an external player. */
+    val forcesInternalPlayer: Boolean get() = isServerStream || clearKeys != null
+}
+
+/** A debrid result that could not be played: what to show, and whether the results are stale. */
+private data class DebridResolveFailure(val message: String, val refreshStreams: Boolean)
 
 private fun playbackUrlFor(playbackInfo: StreamPlaybackInfo): String? =
     playbackInfo.url?.takeIf { it.isNotBlank() }

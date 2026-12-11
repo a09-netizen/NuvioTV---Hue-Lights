@@ -11,6 +11,7 @@ import com.nuvio.tv.core.poster.patternForScreen
 import com.nuvio.tv.core.poster.withCustomPosterUrls
 import com.nuvio.tv.core.tmdb.TmdbEnrichment
 import com.nuvio.tv.data.mediaserver.ServerItemRef
+import com.nuvio.tv.data.trailer.TrailerPlaybackSource
 import com.nuvio.tv.domain.model.FocusedPosterTrailerPlaybackTarget
 import com.nuvio.tv.domain.model.HomeImdbRatingsVisibility
 import com.nuvio.tv.domain.model.DetailImdbRatingsVisibility
@@ -37,6 +38,7 @@ private data class CoreLayoutPrefs(
     val heroCatalogKeys: List<String>,
     val heroSectionEnabled: Boolean,
     val posterLabelsEnabled: Boolean,
+    val modernPosterLabelsEnabled: Boolean,
     val catalogAddonNameEnabled: Boolean,
     val catalogTypeSuffixEnabled: Boolean,
     val classicFocusGradientEnabled: Boolean,
@@ -57,6 +59,7 @@ private data class LayoutUiPrefs(
     val heroCatalogKeys: List<String>,
     val heroSectionEnabled: Boolean,
     val posterLabelsEnabled: Boolean,
+    val modernPosterLabelsEnabled: Boolean,
     val catalogAddonNameEnabled: Boolean,
     val catalogTypeSuffixEnabled: Boolean,
     val classicFocusGradientEnabled: Boolean,
@@ -93,14 +96,19 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
             layoutPreferenceDataStore.selectedLayout,
             layoutPreferenceDataStore.heroCatalogSelections,
             layoutPreferenceDataStore.heroSectionEnabled,
-            layoutPreferenceDataStore.posterLabelsEnabled,
+            combine(
+                layoutPreferenceDataStore.posterLabelsEnabled,
+                layoutPreferenceDataStore.modernPosterLabelsEnabled,
+                ::Pair
+            ),
             layoutPreferenceDataStore.catalogAddonNameEnabled
-        ) { layout, heroCatalogKeys, heroSectionEnabled, posterLabelsEnabled, catalogAddonNameEnabled ->
+        ) { layout, heroCatalogKeys, heroSectionEnabled, (posterLabelsEnabled, modernPosterLabelsEnabled), catalogAddonNameEnabled ->
             CoreLayoutPrefs(
                 layout = layout,
                 heroCatalogKeys = heroCatalogKeys,
                 heroSectionEnabled = heroSectionEnabled,
                 posterLabelsEnabled = posterLabelsEnabled,
+                modernPosterLabelsEnabled = modernPosterLabelsEnabled,
                 catalogAddonNameEnabled = catalogAddonNameEnabled,
                 catalogTypeSuffixEnabled = true,
                 classicFocusGradientEnabled = false,
@@ -165,6 +173,7 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
             heroCatalogKeys = corePrefs.heroCatalogKeys,
             heroSectionEnabled = corePrefs.heroSectionEnabled,
             posterLabelsEnabled = corePrefs.posterLabelsEnabled,
+            modernPosterLabelsEnabled = corePrefs.modernPosterLabelsEnabled,
             catalogAddonNameEnabled = corePrefs.catalogAddonNameEnabled,
             catalogTypeSuffixEnabled = corePrefs.catalogTypeSuffixEnabled,
             classicFocusGradientEnabled = corePrefs.classicFocusGradientEnabled,
@@ -204,7 +213,7 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
             .debounce(300)
             .collectLatest { prefs ->
                 val effectivePosterLabelsEnabled = if (prefs.layout == HomeLayout.MODERN) {
-                    false
+                    prefs.modernPosterLabelsEnabled
                 } else {
                     prefs.posterLabelsEnabled
                 }
@@ -410,7 +419,8 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(item: MetaPreview) {
         title = item.name,
         releaseInfo = item.releaseInfo,
         apiType = item.apiType,
-        fallbackYtId = item.trailerYtIds.firstOrNull()
+        fallbackYtId = item.trailerYtIds.firstOrNull(),
+        fallbackUrl = item.trailerUrls.firstOrNull()
     )
 }
 
@@ -419,7 +429,8 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(
     title: String,
     releaseInfo: String?,
     apiType: String,
-    fallbackYtId: String? = null
+    fallbackYtId: String? = null,
+    fallbackUrl: String? = null
 ) {
     if (!AppFeaturePolicy.inAppTrailerPlaybackEnabled) return
     if (startupGracePeriodActive) return
@@ -427,6 +438,7 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(
 
     // Resolve fallbackYtId from catalog item if not provided
     val resolvedFallbackYtId = fallbackYtId ?: findCatalogItemById(itemId)?.trailerYtIds?.firstOrNull()
+    val resolvedFallbackUrl = fallbackUrl ?: findCatalogItemById(itemId)?.trailerUrls?.firstOrNull()
 
     // Always bump version — only the latest request (highest version) will proceed after debounce
     activeTrailerPreviewItemId = itemId
@@ -463,7 +475,9 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(
 
             withContext(Dispatchers.Main) {
                 if (trailerSource?.videoUrl.isNullOrBlank()) {
-                    val fallbackSource = resolvedFallbackYtId?.let { ytId ->
+                    val fallbackSource = resolvedFallbackUrl?.let { url ->
+                        TrailerPlaybackSource(videoUrl = url)
+                    } ?: resolvedFallbackYtId?.let { ytId ->
                         trailerService.getTrailerPlaybackSourceFromYouTubeUrl(
                             youtubeUrl = "https://www.youtube.com/watch?v=$ytId",
                             title = title,
@@ -474,6 +488,8 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(
                         if (trailerPreviewUrlsState[itemId] != fallbackSource.videoUrl) {
                             trailerPreviewUrlsState[itemId] = fallbackSource.videoUrl
                         }
+                        fallbackSource.youtubeKey?.let { trailerPreviewYoutubeKeys[itemId] = it }
+                            ?: trailerPreviewYoutubeKeys.remove(itemId)
                         val fallbackAudio = fallbackSource.audioUrl
                         if (fallbackAudio.isNullOrBlank()) {
                             trailerPreviewAudioUrlsState.remove(itemId)
@@ -488,12 +504,15 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(
                         }
                         trailerPreviewUrlsState.remove(itemId)
                         trailerPreviewAudioUrlsState.remove(itemId)
+                        trailerPreviewYoutubeKeys.remove(itemId)
                     }
                 } else {
                     val videoUrl = trailerSource.videoUrl
                     if (trailerPreviewUrlsState[itemId] != videoUrl) {
                         trailerPreviewUrlsState[itemId] = videoUrl
                     }
+                    trailerSource.youtubeKey?.let { trailerPreviewYoutubeKeys[itemId] = it }
+                        ?: trailerPreviewYoutubeKeys.remove(itemId)
                     val audioUrl = trailerSource.audioUrl
                     if (audioUrl.isNullOrBlank()) {
                         trailerPreviewAudioUrlsState.remove(itemId)
@@ -532,9 +551,51 @@ private sealed interface ExternalMetaOutcome {
 private fun HomeViewModel.externalEnrichmentOutstanding(itemId: String): Boolean =
     externalMetaPrefetchEnabled && itemId !in prefetchedExternalMetaIds
 
+/**
+ * Live TV fork: holds the hero for an On Demand card until On Demand knows which title it is
+ * (usually a second or two), then runs the normal look-up. Nothing is remembered as "no
+ * details" meanwhile, so coming back to the card always ends with its full details.
+ */
+private fun HomeViewModel.waitForVodMatch(item: MetaPreview) {
+    setEnrichingItemId(item.id)
+    vodMatchWaitJob = viewModelScope.launch {
+        repeat(VOD_MATCH_WAIT_TRIES) {
+            delay(VOD_MATCH_WAIT_STEP_MS)
+            if (com.nuvio.tv.livetv.ondemand.VodHomeIds.tmdbLookupId(item.id) != null) {
+                onItemFocusPipeline(item)
+                return@launch
+            }
+        }
+        // Not matched (only your provider has it): the card's own details, tried again next time.
+        if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
+    }
+}
+
+private const val VOD_MATCH_WAIT_TRIES = 20
+private const val VOD_MATCH_WAIT_STEP_MS = 400L
+
+/**
+ * Live TV fork: the id to ask your addons for. On Demand cards carry their own ids, which no addon
+ * knows: their matched title's id instead, or null (no request) when the card has no match.
+ */
+private fun addonLookupId(id: String): String? =
+    if (com.nuvio.tv.livetv.ondemand.VodHomeIds.uidOf(id) != null) com.nuvio.tv.livetv.ondemand.VodHomeIds.addonId(id)
+    // Downloaded cards: their title's id (not a TMDB-only one); Recordings cards: nothing to look up.
+    else if (com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(id))
+        com.nuvio.tv.livetv.home.SavedHomeIds.lookupId(id)?.takeIf { !it.startsWith("tmdb:") }
+    else id
+
+/** Live TV fork: an On Demand card on Home (its rows aren't in the catalog index). */
+internal fun HomeViewModel.findVodCard(itemId: String): MetaPreview? {
+    if (com.nuvio.tv.livetv.ondemand.VodHomeIds.uidOf(itemId) == null && !com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(itemId)) return null
+    return vodRowsCache.values.firstNotNullOfOrNull { row -> row.items.firstOrNull { it.id == itemId } }
+}
+
 private suspend fun HomeViewModel.fetchExternalMetaOutcome(item: MetaPreview): ExternalMetaOutcome =
     try {
-        val result = metaRepository.getMetaFromAllAddons(item.apiType, item.id, item.sourceAddonBaseUrl)
+        val lookupId = addonLookupId(item.id)
+        val result = if (lookupId == null) NetworkResult.Error("No addon match", NetworkResult.META_NOT_FOUND_CODE)
+            else metaRepository.getMetaFromAllAddons(item.apiType, lookupId, item.sourceAddonBaseUrl)
             .first { it is NetworkResult.Success || it is NetworkResult.Error }
         when {
             result is NetworkResult.Success -> ExternalMetaOutcome.Resolved(result.data)
@@ -556,10 +617,41 @@ private suspend fun HomeViewModel.fetchExternalMetaOutcome(item: MetaPreview): E
         ExternalMetaOutcome.Failed
     }
 
+private fun HomeViewModel.prefetchDetailMeta(item: MetaPreview) {
+    if (!backgroundMetaPrefetchedIds.add(item.id)) return
+    // Live TV fork: On Demand / saved cards ask with their matched title's id (none: no request).
+    val lookupId = addonLookupId(item.id) ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+        metaRepository.getMetaFromAllAddons(
+            type = item.apiType,
+            id = lookupId
+        ).first { it !is NetworkResult.Loading }
+    }
+}
+
 internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
     if (startupGracePeriodActive) {
         deferredEnrichItem = item
         return
+    }
+    vodMatchWaitJob?.cancel()
+    // Live TV fork: a Downloaded or Recordings card with no known title shows what it carries
+    // (no look-ups); a download of a known title gets its details like any other card.
+    if (com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(item.id) &&
+        com.nuvio.tv.livetv.home.SavedHomeIds.lookupId(item.id) == null) {
+        if (item.id !in _enrichedPreviews.value) addEnrichedPreview(item.id, item)
+        if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
+        return
+    }
+    // Live TV fork: an On Demand card. On Demand is asked to match it right away; until it knows
+    // which title the card is, a look-up here would find nothing and be remembered as nothing,
+    // so the hero waits (as it does while a movie's details load) and looks it up once known.
+    if (com.nuvio.tv.livetv.ondemand.VodHomeIds.uidOf(item.id) != null) {
+        com.nuvio.tv.livetv.ondemand.VodHomeIds.focused(item.id)
+        if (com.nuvio.tv.livetv.ondemand.VodHomeIds.tmdbLookupId(item.id) == null) {
+            waitForVodMatch(item)
+            return
+        }
     }
     if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) {
         // Only external enrichment re-opens this gate, so a cached external result still shuts out
@@ -590,15 +682,7 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
             }
             if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
             // Still prefetch full meta in background for instant detail screen.
-            if (item.id !in backgroundMetaPrefetchedIds) {
-                backgroundMetaPrefetchedIds.add(item.id)
-                viewModelScope.launch {
-                    metaRepository.getMetaFromAllAddons(
-                        type = item.apiType,
-                        id = item.id
-                    ).first { it !is NetworkResult.Loading }
-                }
-            }
+            prefetchDetailMeta(item)
             return
         }
     }
@@ -621,6 +705,7 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
             if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
             return@launch
         }
+        prefetchDetailMeta(item)
         // Don't hide the hero if we already have enriched data for this item.
         // The enrichment can proceed in the background without visual disruption.
         val alreadyEnriched = item.id in _enrichedPreviews.value
@@ -629,15 +714,7 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
             if (!externalEnrichmentOutstanding(item.id)) {
                 if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
                 // Still prefetch full meta in background for instant detail screen.
-                if (item.id !in backgroundMetaPrefetchedIds) {
-                    backgroundMetaPrefetchedIds.add(item.id)
-                    launch {
-                        metaRepository.getMetaFromAllAddons(
-                            type = item.apiType,
-                            id = item.id
-                        ).first { it !is NetworkResult.Loading }
-                    }
-                }
+                prefetchDetailMeta(item)
                 return@launch
             }
         }
@@ -713,17 +790,6 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
                 if (_enrichedPreviews.value[item.id] != preview) addEnrichedPreview(item.id, preview)
             }
 
-            // Always prefetch full meta in background for instant detail screen loading.
-            if (item.id !in backgroundMetaPrefetchedIds) {
-                backgroundMetaPrefetchedIds.add(item.id)
-                viewModelScope.launch {
-                    metaRepository.getMetaFromAllAddons(
-                        type = item.apiType,
-                        id = item.id
-                    ).first { it !is NetworkResult.Loading }
-                }
-            }
-
             // Warm up watch progress pipeline so detail screen reads are fast.
             viewModelScope.launch {
                 watchProgressRepository.getAllEpisodeProgress(item.id.substringBefore(":")).first()
@@ -753,6 +819,9 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
  */
 internal fun HomeViewModel.preloadAdjacentItemPipeline(item: MetaPreview) {
     if (startupGracePeriodActive) return
+    // Live TV fork: Downloaded and Recordings cards with no known title have nothing to look up.
+    if (com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(item.id) &&
+        com.nuvio.tv.livetv.home.SavedHomeIds.lookupId(item.id) == null) return
     if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) return
     if (pendingTmdbEnrichItemId == item.id || pendingAdjacentPrefetchItemId == item.id) return
 
@@ -766,6 +835,7 @@ internal fun HomeViewModel.preloadAdjacentItemPipeline(item: MetaPreview) {
 
         if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) return@launch
 
+        prefetchDetailMeta(item)
         try {
             // Launch TMDB and external meta addon fetch in parallel (same as focused pipeline).
             val tmdbDeferred = if (tmdbEnabledForCurrentLayout) {
@@ -815,17 +885,6 @@ internal fun HomeViewModel.preloadAdjacentItemPipeline(item: MetaPreview) {
 
             if (tmdbEnrichment == null && externalMeta == null) {
                 addEnrichedPreview(item.id, item)
-            }
-
-            // Background prefetch for detail screen cache.
-            if (item.id !in backgroundMetaPrefetchedIds) {
-                backgroundMetaPrefetchedIds.add(item.id)
-                viewModelScope.launch {
-                    metaRepository.getMetaFromAllAddons(
-                        type = item.apiType,
-                        id = item.id
-                    ).first { it !is NetworkResult.Loading }
-                }
             }
 
         } finally {
@@ -900,9 +959,11 @@ private fun HomeViewModel.updateCatalogItemWithTmdb(itemId: String, enrichment: 
     fun mergeItem(currentItem: MetaPreview): MetaPreview {
         var merged = currentItem
         if (currentTmdbSettings.useBasicInfo) {
+            // Live TV fork: a single recording keeps its episode's description.
+            val ownDescription = merged.description?.takeIf { com.nuvio.tv.livetv.home.SavedHomeIds.keepsOwnDescription(itemId) }
             merged = merged.copy(
                 name = if (isModernLayout) enrichment.localizedTitle ?: merged.name else merged.name,
-                description = enrichment.description ?: merged.description,
+                description = ownDescription ?: enrichment.description ?: merged.description,
                 genres = if (enrichment.genres.isNotEmpty()) enrichment.genres else merged.genres
             )
         }
@@ -927,7 +988,8 @@ private fun HomeViewModel.updateCatalogItemWithTmdb(itemId: String, enrichment: 
 
     applyEnrichmentToDisplayedRows(itemId, ::mergeItem)
 
-    findCatalogItemById(itemId)?.let { enriched ->
+    // Live TV fork: an On Demand card isn't in the catalog index; its hero gets the merge too.
+    (findCatalogItemById(itemId) ?: findVodCard(itemId)?.let(::mergeItem))?.let { enriched ->
         _lastEnrichedPreview.value = enriched
         addEnrichedPreview(itemId, enriched)
     }
@@ -1003,6 +1065,7 @@ internal fun HomeViewModel.updateCatalogItemImdbRating(itemId: String, rating: F
 private fun HomeViewModel.updateCatalogItemWithMeta(itemId: String, meta: Meta) {
     enrichmentMergedIds.add(itemId)
     val incomingTrailerYtIds = meta.trailerYtIds
+    val incomingTrailerUrls = meta.trailerUrls
     val seasonCount = meta.videos
         .asSequence()
         .mapNotNull { it.season }
@@ -1014,7 +1077,9 @@ private fun HomeViewModel.updateCatalogItemWithMeta(itemId: String, meta: Meta) 
     fun mergeItem(currentItem: MetaPreview): MetaPreview = currentItem.copy(
         background = meta.backdropUrl ?: currentItem.backdropUrl,
         logo = meta.logo ?: currentItem.logo,
-        description = meta.description ?: currentItem.description,
+        // Live TV fork: a single recording keeps its episode's description.
+        description = currentItem.description?.takeIf { com.nuvio.tv.livetv.home.SavedHomeIds.keepsOwnDescription(itemId) }
+            ?: meta.description ?: currentItem.description,
         imdbRating = meta.imdbRating ?: currentItem.imdbRating,
         genres = if (meta.genres.isNotEmpty()) meta.genres else currentItem.genres,
         runtime = meta.runtime ?: currentItem.runtime,
@@ -1023,27 +1088,29 @@ private fun HomeViewModel.updateCatalogItemWithMeta(itemId: String, meta: Meta) 
         language = meta.language ?: currentItem.language,
         country = meta.country ?: currentItem.country,
         seasonCount = seasonCount ?: currentItem.seasonCount,
-        trailerYtIds = if (incomingTrailerYtIds.isNotEmpty()) incomingTrailerYtIds else currentItem.trailerYtIds
+        trailerYtIds = if (incomingTrailerYtIds.isNotEmpty()) incomingTrailerYtIds else currentItem.trailerYtIds,
+        trailerUrls = if (incomingTrailerUrls.isNotEmpty()) incomingTrailerUrls else currentItem.trailerUrls
     )
 
     updateIndexedCatalogItem(itemId, ::mergeItem)
     clearEnrichmentFailure(itemId)
 
     applyEnrichmentToDisplayedRows(itemId, ::mergeItem)
-    findCatalogItemById(itemId)?.let { enriched ->
+    // Live TV fork: an On Demand card isn't in the catalog index; its hero gets the merge too.
+    (findCatalogItemById(itemId) ?: findVodCard(itemId)?.let(::mergeItem))?.let { enriched ->
         _lastEnrichedPreview.value = enriched
         addEnrichedPreview(itemId, enriched)
     }
 
     // If external meta brought new trailerYtIds and the item has no trailer resolved yet, retry.
     // Only retry if this item is currently focused — avoid prefetching trailers for adjacent items.
-    if (incomingTrailerYtIds.isNotEmpty() && !trailerPreviewUrlsState.containsKey(itemId) && activeTrailerPreviewItemId == itemId) {
+    if ((incomingTrailerYtIds.isNotEmpty() || incomingTrailerUrls.isNotEmpty()) && !trailerPreviewUrlsState.containsKey(itemId) && activeTrailerPreviewItemId == itemId) {
         trailerPreviewNegativeCache.remove(itemId)
         trailerPreviewLoadingIds.remove(itemId)
         // Bump version so any in-flight pipeline for this item treats itself as stale
         // and won't overwrite the retry result with a negative cache entry.
         trailerPreviewRequestVersion++
-        val currentItem = findCatalogItemById(itemId) ?: return
+        val currentItem = findCatalogItemById(itemId) ?: findVodCard(itemId) ?: return
         requestTrailerPreviewPipeline(currentItem)
     }
 }

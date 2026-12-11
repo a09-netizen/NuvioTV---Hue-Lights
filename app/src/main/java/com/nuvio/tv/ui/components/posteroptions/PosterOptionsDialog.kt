@@ -59,7 +59,13 @@ fun PosterOptionsDialog(
     onDismiss: () -> Unit,
     onDetails: () -> Unit,
     onToggleLibrary: () -> Unit,
-    onToggleWatched: () -> Unit
+    onToggleWatched: () -> Unit,
+    /** Live TV fork: the Calendar's bell for a show ("Ring the bell…"), when offered. */
+    bellLabel: String? = null,
+    onBell: () -> Unit = {},
+    /** Live TV fork: one more option (On Demand's "Fix Match"), when offered. */
+    extraLabel: String? = null,
+    onExtra: () -> Unit = {}
 ) {
     val primaryFocusRequester = remember { FocusRequester() }
 
@@ -105,6 +111,32 @@ fun PosterOptionsDialog(
                     }
                 }
             )
+        }
+
+        if (bellLabel != null) {
+            Button(
+                onClick = onBell,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text(bellLabel)
+            }
+        }
+
+        if (extraLabel != null) {
+            Button(
+                onClick = onExtra,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.colors(
+                    containerColor = NuvioTheme.colors.BackgroundCard,
+                    contentColor = NuvioTheme.colors.TextPrimary
+                )
+            ) {
+                Text(extraLabel)
+            }
         }
 
         Button(
@@ -162,7 +194,9 @@ fun PosterListPickerDialog(
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(max = 300.dp),
+                .heightIn(max = 300.dp)
+                // Shrink the list before the Save button when the dialog hits the screen height
+                .weight(1f, fill = false),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(tabs, key = { it.key }) { tab ->
@@ -226,11 +260,19 @@ fun PosterListPickerDialog(
 fun PosterOptionsHost(
     state: PosterOptionsState,
     controller: PosterOptionsController,
-    onNavigateToDetail: (id: String, type: String, addonBaseUrl: String) -> Unit
+    onNavigateToDetail: (id: String, type: String, addonBaseUrl: String) -> Unit,
+    /** Live TV fork: offer the Calendar's bell for shows (Search). */
+    calendarBell: Boolean = false,
+    /** Live TV fork: one more option at the end (On Demand's "Fix Match"). */
+    extraLabel: String? = null,
+    onExtra: () -> Unit = {}
 ) {
     val target = state.target
     if (target != null) {
         val isSeries = isSeriesLikeType(target.apiType)
+        val bell = if (calendarBell && isSeries) {
+            com.nuvio.tv.livetv.calendar.rememberShowBell(target.id, null, target.name, target.poster, target.background)
+        } else null
         PosterOptionsDialog(
             title = target.name,
             isInLibrary = state.isInLibrary,
@@ -258,6 +300,16 @@ fun PosterOptionsHost(
                     controller.toggleMovieWatched()
                 }
                 controller.dismiss()
+            },
+            bellLabel = bell?.let { if (it.on) "Turn off the bell" else "Ring the bell (new episodes on your Calendar)" },
+            onBell = {
+                bell?.toggle?.invoke()
+                controller.dismiss()
+            },
+            extraLabel = extraLabel,
+            onExtra = {
+                controller.dismiss()
+                onExtra()
             }
         )
     }

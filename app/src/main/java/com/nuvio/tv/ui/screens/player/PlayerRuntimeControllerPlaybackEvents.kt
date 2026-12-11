@@ -1,11 +1,19 @@
 package com.nuvio.tv.ui.screens.player
 
+import com.nuvio.tv.data.repository.AddonPlayerAction
+import com.nuvio.tv.data.repository.AddonPlayerEventTarget
 import android.net.Uri
 import android.util.Log
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import com.nuvio.tv.R
+import com.nuvio.tv.core.player.BitrateAwareLoadControl
+import com.nuvio.tv.core.player.DolbyVisionConversionStats
+import com.nuvio.tv.core.player.DolbyVisionMetadataFormatter
+import com.nuvio.tv.core.player.DoviBridge
 import com.nuvio.tv.core.player.LastPlaybackDiagnostics
+import com.nuvio.tv.core.tracking.TRACKING_COMPLETION_BAR_PERCENT
 import com.nuvio.tv.core.tracking.TRACKING_SCROBBLE_DIAGNOSTIC_TAG
 import com.nuvio.tv.core.tracking.TrackingMediaKind
 import com.nuvio.tv.core.tracking.TrackingMediaReference
@@ -349,6 +357,42 @@ internal fun shouldTreatAsNaturalPlaybackCompletion(
 /** Streams shorter than ~2:01 are treated as error/placeholder clips, not real episodes. */
 internal fun isShortPlaceholderDuration(duration: Long): Boolean = duration in 1..120_999L
 
+private val allocatorTargetBufferSize by lazy {
+    runCatching {
+        DefaultAllocator::class.java.getDeclaredField("targetBufferSize").apply { isAccessible = true }
+    }.getOrNull()
+}
+
+private fun PlayerRuntimeController.isOnDemandForDiagnostics(): Boolean =
+    !LivePlaybackUiPolicy.isLivePlayback(
+        playerReportsLive = _exoPlayer?.isCurrentMediaItemLive == true,
+        contentType = contentType,
+        latchedLive = _playbackTimeline.value.isLive
+    ) && !com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType)
+
+internal fun PlayerRuntimeController.captureOnDemandPlaybackMemorySnapshot(): PlaybackMemorySnapshot? =
+    if (isOnDemandForDiagnostics()) capturePlaybackMemorySnapshot() else null
+
+internal fun PlayerRuntimeController.capturePlaybackMemorySnapshot(): PlaybackMemorySnapshot {
+    val runtime = Runtime.getRuntime()
+    val loadControl = _loadControl.takeIf { _exoPlayer != null && !isUsingMpvEngine() }
+    val allocator = loadControl?.allocator
+    val targetBytes = when (loadControl) {
+        is BitrateAwareLoadControl -> loadControl.activeTargetBufferBytes
+        // Stock Media3 exposes allocated bytes publicly, but keeps the selected target private.
+        else -> (allocator as? DefaultAllocator)?.let {
+            runCatching { synchronized(it) { allocatorTargetBufferSize?.getInt(it) } }.getOrNull()
+        }
+    }
+
+    return PlaybackMemorySnapshot(
+        javaHeapUsedBytes = (runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0L),
+        javaHeapLimitBytes = runtime.maxMemory(),
+        exoAllocatedBufferBytes = allocator?.totalBytesAllocated?.toLong()?.takeIf { it >= 0L },
+        exoTargetBufferBytes = targetBytes?.toLong()?.takeIf { it > 0L }
+    )
+}
+
 internal fun PlayerRuntimeController.startProgressUpdates() {
     progressJob?.cancel()
     progressJob = scope.launch {
@@ -356,6 +400,21 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
             if (isUsingMpvEngine()) {
                 val view = mpvView
                 if (view != null) {
+                    val failure = view.consumePlaybackFailure()
+                    if (failure != null && streamFallbackSession?.ownsPlayback(currentStreamUrl) == true) {
+                        if (tryMpvFallbackUserAgentRetry()) {
+                            delay(150L)
+                            continue
+                        }
+                        pauseWatchStatsPlayback()
+                        if (!maybeAutoSwitchInternalPlayerOnStartupError(failure, allowEngineFailover = true) &&
+                            !tryNextStream(failure)
+                        ) {
+                            cancelNextEpisodeAutoPlayOnFatalError()
+                            _uiState.update { it.copy(error = failure, isBuffering = false, showLoadingOverlay = false) }
+                        }
+                        return@launch
+                    }
                     val pos = view.currentPositionMs().coerceAtLeast(0L)
                     val playerDuration = view.durationMs().coerceAtLeast(0L)
                     applyPendingMpvSeekIfNeeded(
@@ -365,13 +424,20 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                     )
                     val playingNow = view.isPlayingNow()
                     subtitleCueTracker.updateText(view.currentSubtitleText())
-                    val cacheBuffering = view.isPausedForCacheNow() || view.isCoreIdleNow()
+                    val pausedForCache = view.isPausedForCacheNow()
+                    val cacheBuffering = pausedForCache || view.isCoreIdleNow()
+                    val fromRequestedMedia = view.isPositionFromRequestedMedia()
                     var firstFrameReady = hasRenderedFirstFrame
                         if (!firstFrameReady) {
-                            firstFrameReady = view.isPositionFromRequestedMedia() &&
+                            firstFrameReady = fromRequestedMedia &&
                                 (pos > 0L || (playingNow && !cacheBuffering && playerDuration > 0L))
                             if (firstFrameReady) {
                                 hasRenderedFirstFrame = true
+                                if (mpvFallbackUserAgentRetried) {
+                                    PlayerPlaybackNetworking.rememberFallbackUserAgentHost(currentStreamUrl)
+                                }
+                                markMpvChaptersStale()
+                                recordPlayedRelease()
                                 resetMpvStartupWatchdog()
                                 scheduleMpvStableProgressReset()
                                 val clickToFirstFrameMs = launchStartedAtElapsedMs
@@ -396,21 +462,37 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                         lastKnownDuration = playerDuration
                     }
                     val displayPosition = pendingPreviewSeekPosition ?: pos
+                    val bufferedPosition = pos + (view.demuxerCacheDurationSec() * 1000.0).toLong()
                     val playingForWatchClock = playingNow && !cacheBuffering
                     mpvDurationGrowth = LivePlaybackUiPolicy.nextDurationGrowth(
                         previous = mpvDurationGrowth,
                         mediaKey = currentStreamUrl,
                         durationMs = playerDuration,
-                        fromRequestedMedia = view.isPositionFromRequestedMedia()
+                        fromRequestedMedia = fromRequestedMedia
                     )
+                    val isLive = view.isLiveStreamNow()
                     publishPlaybackTimeline(
                         currentPosition = displayPosition,
                         duration = playerDuration,
-                        bufferedPosition = (pos + (view.demuxerCacheDurationSec() * 1000.0).toLong())
-                            .coerceAtLeast(displayPosition),
-                        playerReportsLive = view.isLiveStreamNow() || mpvDurationGrowth.grew,
+                        bufferedPosition = bufferedPosition.coerceAtLeast(displayPosition),
+                        // Live TV fork: a recording still being made looks live to the player (and its
+                        // length keeps growing), but it's a recording: skipping back and forward stay on.
+                        playerReportsLive = ((view.isPositionFromRequestedMedia() && isLive) || mpvDurationGrowth.grew) &&
+                            !com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType),
                         isPlaying = playingForWatchClock
                     )
+                    if (fromRequestedMedia && isOnDemandForDiagnostics()) {
+                        playbackAnalyticsDiagnostics.recordMpvProgressSnapshot(
+                            positionMs = pos,
+                            bufferedPositionMs = bufferedPosition,
+                            durationMs = playerDuration,
+                            speed = _uiState.value.playbackSpeed,
+                            playWhenReady = playingNow,
+                            isBuffering = !firstFrameReady || pausedForCache,
+                            rebufferCount = rebufferCount,
+                            rebufferTotalMs = rebufferTotalMs
+                        )
+                    }
                     // Prefer the largest known duration; MPV can report a shorter one transiently.
                     // The playerDuration check stays: lastKnownDuration can still hold the previous
                     // stream's value until it resets.
@@ -418,29 +500,43 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                     val nearEnd = endDetectionArmed && playerDuration > 0L &&
                         pos >= (effectiveDuration - PlayerNextEpisodeRules.NEAR_END_MS)
                     val eofNow = view.isEofReached()
+                    updateWatchStatsPlayback(
+                        playing = watchStatsMpvMediaRequested && firstFrameReady &&
+                            fromRequestedMedia && playingForWatchClock && !eofNow,
+                        live = isLive || mpvDurationGrowth.grew
+                    )
                     if (!eofNow) mpvEofSeenClear = true
                     val mpvEofReached = mpvEofSeenClear && eofNow
-                    val naturalEnded = !view.isLiveStreamNow() && (nearEnd || mpvEofReached) && shouldTreatAsNaturalPlaybackCompletion(
+                    val naturalEnded = !isLive && (nearEnd || mpvEofReached) && shouldTreatAsNaturalPlaybackCompletion(
                         hasRenderedFirstFrame = firstFrameReady,
                         hasFatalError = !_uiState.value.error.isNullOrBlank(),
                         durationMs = effectiveDuration
                     )
+                    // Live TV fork: a recording that has played to its end finishes (and returns to
+                    // Recordings) whatever its length; the check above skips anything under about
+                    // two minutes as a placeholder clip.
+                    val recordingEnded = !naturalEnded &&
+                        com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType) &&
+                        !isLive && mpvEofReached && firstFrameReady &&
+                        _uiState.value.error.isNullOrBlank()
                     val wasEnded = _uiState.value.playbackEnded
                     _uiState.update { state ->
                         state.copy(
                             isPlaying = playingNow,
-                            isBuffering = if (naturalEnded) false else (!firstFrameReady || cacheBuffering),
+                            isBuffering = if (naturalEnded || recordingEnded) false else (!firstFrameReady || cacheBuffering),
                             showLoadingOverlay = if (state.loadingOverlayEnabled) !firstFrameReady else false,
                             // Snap the loading-logo fill to 100% once playback is
                             // ready so the logo finishes filling on dismissal.
                             loadingProgress = if (firstFrameReady && state.loadingProgress != null) 1f else state.loadingProgress,
-                            playbackEnded = naturalEnded
+                            playbackEnded = naturalEnded || recordingEnded
                         )
                     }
+                    if (playingForWatchClock) tryShowParentalGuide()
                     // libmpv has no Media3 listener callbacks. Keep Android's active media
                     // session in sync with the state sampled by this existing progress tick.
                     refreshMpvMediaSession()
                     updateMpvTracksOnTick()
+                    updateMpvChaptersOnTick()
                     recomputeChapterSkipIntervalsIfNeeded()
                     updateActiveSkipInterval(pos)
                     if (!_playbackTimeline.value.isLive) {
@@ -461,6 +557,8 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
             }
 
             _exoPlayer?.let { player ->
+                // Also picks up opting in while the player is already playing.
+                updateExoWatchStats(player)
                 val pos = player.currentPosition.coerceAtLeast(0L)
                 val playerDuration = player.duration
                 if (playerDuration > lastKnownDuration) {
@@ -471,9 +569,23 @@ internal fun PlayerRuntimeController.startProgressUpdates() {
                     currentPosition = displayPosition,
                     duration = playerDuration.coerceAtLeast(0L),
                     bufferedPosition = player.bufferedPosition.coerceAtLeast(displayPosition),
-                    playerReportsLive = player.isCurrentMediaItemLive,
+                    // Live TV fork: a recording still being made looks live to the player, but
+                    // it's a recording: skipping back and forward stay on.
+                    playerReportsLive = player.isCurrentMediaItemLive &&
+                        !com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType),
                     isPlaying = player.isPlaying
                 )
+                // Live TV fork: a recording that has played to its end finishes (and returns to
+                // Recordings) whatever its length; Nuvio's own end check skips anything under
+                // about two minutes as a placeholder clip.
+                if (com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType) &&
+                    player.playbackState == Player.STATE_ENDED &&
+                    !player.isCurrentMediaItemLive &&
+                    !_uiState.value.playbackEnded &&
+                    _uiState.value.error.isNullOrBlank()
+                ) {
+                    _uiState.update { it.copy(playbackEnded = true, isBuffering = false) }
+                }
                 playbackAnalyticsDiagnostics.recordProgressSnapshot(
                     player = player,
                     hasRenderedFirstFrame = hasRenderedFirstFrame,
@@ -611,6 +723,21 @@ internal fun PlayerRuntimeController.checkExoPlaybackOverrun(
 internal fun PlayerRuntimeController.stopProgressUpdates() {
     progressJob?.cancel()
     progressJob = null
+    // Live TV fork: a recording that has played to its end finishes (and returns to Recordings)
+    // whatever its length. Nuvio's own end check skips anything under about two minutes as a
+    // placeholder clip, and the progress check above stops at the end, so it's caught here,
+    // where the player stops it.
+    val player = _exoPlayer
+    if (player != null &&
+        !isUsingMpvEngine() &&
+        com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType) &&
+        player.playbackState == Player.STATE_ENDED &&
+        !player.isCurrentMediaItemLive &&
+        !_uiState.value.playbackEnded &&
+        _uiState.value.error.isNullOrBlank()
+    ) {
+        _uiState.update { it.copy(playbackEnded = true, isBuffering = false) }
+    }
 }
 
 internal fun PlayerRuntimeController.startWatchProgressSaving() {
@@ -635,13 +762,16 @@ internal fun PlayerRuntimeController.submitPlaybackIssueReport() {
         state.playbackIssueReportStatus == PlaybackIssueReportStatus.Sent
     ) return
     val timeline = _playbackTimeline.value
-    val diagnostics = lastPlaybackDiagnosticsForReport.takeIf { it.timestampMs > 0L }
+    val isStalker = com.nuvio.tv.core.player.isStalkerPlaybackAddress(currentStreamUrl) || mediaSourceFactory.stalkerMediaPolicy != null
+    val diagnosticSnapshot = lastPlaybackDiagnosticsForReport.takeIf { it.timestampMs > 0L }
         ?: LastPlaybackDiagnostics(
             timestampMs = System.currentTimeMillis(),
             host = currentStreamUrl.reportSafeHost(),
             result = state.error?.let { "Error: $it" } ?: "Pending"
         )
-    val reportError = lastPlaybackIssueError
+    val diagnostics = if (isStalker) diagnosticSnapshot.copy(host = "stalker", streamUrl = null, headersJson = null,
+        result = diagnosticSnapshot.result.takeIf { it in setOf("Pending", "Played") } ?: "Stalker playback failed") else diagnosticSnapshot
+    val rawReportError = lastPlaybackIssueError
         ?: PlaybackIssueErrorInput(
             displayMessage = state.error,
             errorCode = null,
@@ -651,6 +781,10 @@ internal fun PlayerRuntimeController.submitPlaybackIssueReport() {
             causeMessage = null,
             httpStatus = null
         )
+    val reportError = if (isStalker) rawReportError.copy(
+        displayMessage = if (state.error == null) null else "Stalker playback failed",
+        causeMessage = null
+    ) else rawReportError
     val audioTrack = state.audioTracks.reportTrackLabel(state.selectedAudioTrackIndex)
     val subtitleTrack = state.subtitleTracks.reportTrackLabel(state.selectedSubtitleTrackIndex)
     val reportReason = PlayerStartupLoadingPolicy.loadingStallReportReason(
@@ -678,21 +812,21 @@ internal fun PlayerRuntimeController.submitPlaybackIssueReport() {
         episode = currentEpisode,
         episodeTitle = currentEpisodeTitle,
         releaseYear = year,
-        streamUrl = currentStreamUrl,
+        streamUrl = if (isStalker) "" else currentStreamUrl,
         streamMimeType = currentStreamMimeType,
         streamName = state.currentStreamName,
         addonName = currentAddonName,
         videoHash = currentVideoHash,
         videoSize = currentVideoSize,
-        requestHeaders = currentHeaders,
-        responseHeaders = currentStreamResponseHeaders,
+        requestHeaders = if (isStalker) emptyMap() else currentHeaders,
+        responseHeaders = if (isStalker) emptyMap() else currentStreamResponseHeaders,
         playerEngine = currentInternalPlayerEngine.name,
         loading = loadingInput,
         positionMs = timeline.currentPosition.takeIf { it > 0L },
         durationMs = timeline.duration.takeIf { it > 0L },
         bufferedPositionMs = timeline.bufferedPosition.takeIf { it > 0L },
-        selectedAudioTrack = audioTrack,
-        selectedSubtitleTrack = subtitleTrack,
+        selectedAudioTrack = if (isStalker) null else audioTrack,
+        selectedSubtitleTrack = if (isStalker) null else subtitleTrack,
         isTorrentStream = isTorrentStream,
         playbackSettings = buildPlaybackIssuePlaybackSettingsInput(),
         playbackAnalytics = playbackAnalyticsInput
@@ -816,7 +950,8 @@ private fun PlayerRuntimeController.buildPlaybackIssuePlaybackSettingsInput(): P
         nextEpisodeThresholdPercent = settings.nextEpisodeThresholdPercent,
         nextEpisodeThresholdMinutesBeforeEnd = settings.nextEpisodeThresholdMinutesBeforeEnd,
         streamReuseLastLinkEnabled = settings.streamReuseLastLinkEnabled,
-        streamReuseLastLinkCacheHours = settings.streamReuseLastLinkCacheHours
+        streamReuseLastLinkCacheHours = settings.streamReuseLastLinkCacheHours,
+        adaptiveVodBufferEnabled = settings.adaptiveVodBufferEnabled
     )
 }
 
@@ -838,6 +973,7 @@ private fun List<TrackInfo>.reportTrackLabel(selectedIndex: Int): String? {
 }
 
 private fun String.reportSafeHost(): String {
+    if (com.nuvio.tv.core.player.isStalkerPlaybackAddress(this)) return "stalker"
     return runCatching { Uri.parse(this).host ?: "unknown" }.getOrDefault("unknown")
 }
 
@@ -859,13 +995,13 @@ internal fun PlayerRuntimeController.saveWatchProgressIfNeeded() {
     }
 }
 
-internal fun PlayerRuntimeController.saveWatchProgress() {
+internal fun PlayerRuntimeController.saveWatchProgress(naturalEnd: Boolean = false) {
     if (!hasRenderedFirstFrame) return
     if (_playbackTimeline.value.isLive) return
     val currentPosition = currentPlaybackPositionMs() ?: return
     val duration = getEffectiveDuration(currentPosition)
     if (isShortPlaceholderDuration(duration)) return
-    saveWatchProgressInternal(currentPosition, duration)
+    saveWatchProgressInternal(currentPosition, duration, naturalEnd = naturalEnd)
 }
 
 internal fun PlayerRuntimeController.getEffectiveDuration(position: Long): Long {
@@ -895,6 +1031,7 @@ private fun PlayerRuntimeController.isShortPlaceholderStream(): Boolean {
  * watched or trigger auto-play next.
  */
 internal fun PlayerRuntimeController.handleNaturalPlaybackEnded() {
+    if (returnToFeatureAfterExtraEnded()) return
     val position = currentPlaybackPositionMs() ?: 0L
     val duration = getEffectiveDuration(position)
     val hasFatalError = !_uiState.value.error.isNullOrBlank()
@@ -916,11 +1053,12 @@ internal fun PlayerRuntimeController.handleNaturalPlaybackEnded() {
         return
     }
 
-    emitCompletionScrobbleStop(progressPercent = 99.5f)
+    emitAddonPlayerEvent(AddonPlayerAction.STOP)
+    emitCompletionScrobbleStop(progressPercent = 100f)
     if (contentType.equals("cloud", ignoreCase = true)) {
         saveCloudLibraryProgress(position, duration, completed = true)
     } else {
-        saveWatchProgress()
+        saveWatchProgress(naturalEnd = true)
     }
     resetPostPlayStateAfterPlaybackEnded()
 }
@@ -959,7 +1097,23 @@ internal fun PlayerRuntimeController.currentWatchProgress(
     lastWatched = lastWatched
 )
 
-internal fun PlayerRuntimeController.saveWatchProgressInternal(position: Long, duration: Long, syncRemote: Boolean = true) {
+/**
+ * @param naturalEnd the playback reached its end, which finishes it whatever bar the progress source
+ * counts from: the trackers are told 100 there too.
+ */
+internal fun PlayerRuntimeController.saveWatchProgressInternal(
+    position: Long,
+    duration: Long,
+    syncRemote: Boolean = true,
+    naturalEnd: Boolean = false
+) {
+    // Another title of the disc, an extra, is not the item's progress.
+    if (isPlayingDiscExtra()) return
+    // Live TV fork: a recording keeps its own place (kept out of Continue Watching and history).
+    if (com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType)) {
+        if (position >= 1000) com.nuvio.tv.livetv.record.RecordingResume.save(context, contentId, position, duration)
+        return
+    }
     if (contentType.equals("cloud", ignoreCase = true)) {
         saveCloudLibraryProgress(position, duration, completed = false)
         return
@@ -973,6 +1127,12 @@ internal fun PlayerRuntimeController.saveWatchProgressInternal(position: Long, d
 
     val progress = currentWatchProgress(parentContentId, parentContentType, position, duration, System.currentTimeMillis())
         .copy(progressPercent = fallbackPercent)
+    // Past the app's own bar, a progress source that counts a watch only from a higher point decides
+    // whether this stop finished the item: below its bar the source keeps a pause, and marking the
+    // item watched here would show it watched next to the position the source offers to resume.
+    // The marker is read now, on the player's thread.
+    val asksSourceBar = !naturalEnd && progress.progressPercentage >= WatchProgress.COMPLETED_THRESHOLD
+    val contentEndPercent = if (asksSourceBar) currentContentEndPercent() else null
 
     scope.launch(kotlinx.coroutines.NonCancellable) {
         try {
@@ -981,7 +1141,16 @@ internal fun PlayerRuntimeController.saveWatchProgressInternal(position: Long, d
                 videoId = progress.videoId,
                 profileId = profileId
             )
-            val normalizedProgress = progress.copy(contentId = effectiveContentId)
+            // The bar travels on the row, so the repository's own completion check and a later read
+            // of the saved row agree with the decision made here.
+            val normalizedProgress = progress.copy(
+                contentId = effectiveContentId,
+                completionThresholdOverride = if (asksSourceBar) {
+                    watchProgressRepository.sourceCompletionThreshold(contentEndPercent)
+                } else {
+                    null
+                }
+            )
             if (normalizedProgress.isCompleted()) {
                 if (!hasMarkedCurrentEpisodeCompleted) {
                     hasMarkedCurrentEpisodeCompleted = true
@@ -1041,12 +1210,18 @@ internal fun PlayerRuntimeController.refreshScrobbleItem() {
     currentScrobbleItem = buildScrobbleItem()
     hasSentScrobbleStartForCurrentItem = false
     hasRequestedScrobbleStartForCurrentItem = false
+    hasSentStartAboveCompletionBarForCurrentItem = false
     scrobbleStartRequestGeneration++
     hasSentCompletionScrobbleForCurrentItem = false
+    hasOpenedScrobbleSessionForCurrentItem = false
+    scrobbleStartProgressPercent = null
+    scrobblePlaybackId = System.nanoTime()
     logScrobbleDiagnostic("item_refreshed")
 }
 
 internal fun PlayerRuntimeController.buildScrobbleItem(): TrackingMediaReference? {
+    // Live TV fork: recordings are never sent to Trakt or other trackers.
+    if (com.nuvio.tv.livetv.record.RecordingResume.isRecording(contentType)) return null
     val rawContentId = contentId ?: return null
     val isServerItem = ServerItemRef.isServerId(rawContentId)
     val parentMetaId = if (isServerItem) serverImdbId(rawContentId) ?: return null else rawContentId
@@ -1068,10 +1243,45 @@ internal fun PlayerRuntimeController.buildScrobbleItem(): TrackingMediaReference
     }
 }
 
+internal fun PlayerRuntimeController.emitAddonPlayerEvent(
+    action: AddonPlayerAction,
+    resend: Boolean = false
+) {
+    if (isShortPlaceholderStream()) return
+    val positionMs = currentPlaybackPositionMs() ?: 0L
+    val durationMs = currentPlaybackDurationMs().takeIf { it > 0 } ?: lastKnownDuration
+    val active = activeAddonPlayerEventTarget
+    if (action == AddonPlayerAction.STOP) {
+        if (active == null) return
+        activeAddonPlayerEventTarget = null
+        lastAddonPlayerAction = null
+        addonEventDispatcher.player(active, AddonPlayerAction.STOP, positionMs, durationMs)
+        return
+    }
+    val type = contentType ?: return
+    val videoId = currentVideoId?.takeIf { it.isNotBlank() } ?: contentId ?: return
+    val target = AddonPlayerEventTarget(type = type, videoId = videoId)
+    if (active != null && active != target) {
+        addonEventDispatcher.player(active, AddonPlayerAction.STOP, positionMs, durationMs)
+        activeAddonPlayerEventTarget = null
+        lastAddonPlayerAction = null
+    }
+    if (action == AddonPlayerAction.PAUSE && activeAddonPlayerEventTarget == null) return
+    if (!resend && action == lastAddonPlayerAction && activeAddonPlayerEventTarget == target) return
+    activeAddonPlayerEventTarget = target
+    lastAddonPlayerAction = action
+    addonEventDispatcher.player(target, action, positionMs, durationMs)
+}
+
 internal fun PlayerRuntimeController.emitScrobbleStart() {
+    emitAddonPlayerEvent(AddonPlayerAction.START)
     logScrobbleDiagnostic("start_evaluated")
     if (isShortPlaceholderStream()) {
         logScrobbleDiagnostic("start_skipped", "reason=short_placeholder")
+        return
+    }
+    if (isPlayingDiscExtra()) {
+        logScrobbleDiagnostic("start_skipped", "reason=disc_extra")
         return
     }
     if (hasRequestedScrobbleStartForCurrentItem) {
@@ -1079,15 +1289,31 @@ internal fun PlayerRuntimeController.emitScrobbleStart() {
         return
     }
 
-    // Don't start a new Trakt scrobble session if playback resumes at ≥80%.
-    // This avoids creating a duplicate history entry when the user continues
-    // watching something already marked as watched. If the user seeks back
-    // below 80%, the next progress update will re-trigger scrobble start.
+    /*
+     * A playback that resumes above the completion bar gets its start too, so the trackers that show
+     * the user as watching can report it. That start opens nothing here (see
+     * `emitScrobbleStartAboveCompletionBar`), as a sessionless report only the trackers that keep a
+     * watching state of their own take. A tracker that records a watch on a stop would otherwise see
+     * the same viewing both start and finish.
+     */
     val currentProgress = currentPlaybackProgressPercent()
-    if (currentProgress >= 80f) {
-        logScrobbleDiagnostic("start_skipped", "reason=completion_threshold progress=$currentProgress")
+    if (currentProgress.toDouble() >= TRACKING_COMPLETION_BAR_PERCENT) {
+        emitScrobbleStartAboveCompletionBar(currentProgress)
         return
     }
+    // Under the bar again (a fresh playback, or one seeked back): the session below owns the item,
+    // and a start already sent above the bar does not stand in its way.
+    hasSentStartAboveCompletionBarForCurrentItem = false
+    hasOpenedScrobbleSessionForCurrentItem = true
+    scrobbleStartProgressPercent = currentProgress.toDouble()
+    // A new stretch of playback starts here. A completion stop sent before it does not stand for
+    // this one, so the stop that ends it may be reported again.
+    // A completion stop the previous stretch reported does not belong to the session this start
+    // opens: a new id keeps the tracker's collapse rule from dropping the stop that ends it.
+    if (hasSentCompletionScrobbleForCurrentItem) {
+        scrobblePlaybackId = System.nanoTime()
+    }
+    hasSentCompletionScrobbleForCurrentItem = false
 
     hasRequestedScrobbleStartForCurrentItem = true
     val requestGeneration = ++scrobbleStartRequestGeneration
@@ -1110,7 +1336,12 @@ internal fun PlayerRuntimeController.emitScrobbleStart() {
         logScrobbleDiagnostic("start_dispatching", "requestGeneration=$requestGeneration progress=$progressPercent")
         val failures = trackingScrobbleCoordinator.scrobble(
             action = TrackingScrobbleAction.START,
-            event = TrackingScrobbleEvent(item, progressPercent.toDouble())
+            event = TrackingScrobbleEvent(
+                item,
+                progressPercent.toDouble(),
+                hasPlaybackSession = true,
+                playbackId = scrobblePlaybackId
+            )
         )
         logScrobbleDiagnostic(
             "start_dispatched",
@@ -1125,10 +1356,65 @@ internal fun PlayerRuntimeController.emitScrobbleStart() {
     }
 }
 
+/*
+ * The start of a playback that begins above the completion bar.
+ *
+ * The trackers that keep a "watching now" state of their own want to hear about the playback
+ * whatever position it starts from, so the start goes out here instead of being dropped. It opens
+ * nothing locally: it never arms the pause and stop policy, which is what keeps every other event
+ * exactly as it is for a playback that was already past the bar. It is marked sessionless, so only
+ * the trackers that keep a watching state of their own take it.
+ *
+ * One start per playback stretch: the pause that ends it clears the mark, so the resume after the
+ * pause reports the watching state again, and a seek back under the bar hands the item to the path
+ * above.
+ */
+internal fun PlayerRuntimeController.emitScrobbleStartAboveCompletionBar(progressPercent: Float) {
+    if (!shouldSendStartAboveCompletionBar(hasSentStartAboveCompletionBarForCurrentItem, progressPercent)) {
+        logScrobbleDiagnostic("start_skipped", "reason=above_completion_already_sent progress=$progressPercent")
+        return
+    }
+    hasSentStartAboveCompletionBarForCurrentItem = true
+    scrobbleStartProgressPercent = progressPercent.toDouble()
+    // The resume opens a new stretch of the same playback, so its stop may report the finish even
+    // when an idle stop below the bar already latched one.
+    hasSentCompletionScrobbleForCurrentItem = false
+    logScrobbleDiagnostic("start_queued", "reason=above_completion progress=$progressPercent")
+    scope.launch {
+        // The episode mapping decides the season and episode number a start is sent with, the same
+        // as on the way below the bar.
+        traktMappingJob?.join()
+        currentScrobbleItem = buildScrobbleItem()
+        val item = currentScrobbleItem
+        if (item == null) {
+            hasSentStartAboveCompletionBarForCurrentItem = false
+            logScrobbleDiagnostic("start_cancelled", "reason=above_completion_no_scrobble_item")
+            return@launch
+        }
+        val failures = trackingScrobbleCoordinator.scrobble(
+            action = TrackingScrobbleAction.START,
+            event = TrackingScrobbleEvent(
+                item,
+                currentPlaybackProgressPercent().toDouble(),
+                sessionless = true,
+                playbackId = scrobblePlaybackId
+            )
+        )
+        logScrobbleDiagnostic(
+            "start_dispatched",
+            "reason=above_completion failures=${failures.map { failure -> failure.providerId.storageId }}"
+        )
+    }
+}
+
 internal fun PlayerRuntimeController.emitScrobbleStop(progressPercent: Float? = null) {
     logScrobbleDiagnostic("stop_evaluated", "providedProgress=${progressPercent ?: "none"}")
     if (isShortPlaceholderStream()) {
         logScrobbleDiagnostic("stop_skipped", "reason=short_placeholder")
+        return
+    }
+    if (isPlayingDiscExtra()) {
+        logScrobbleDiagnostic("stop_skipped", "reason=disc_extra")
         return
     }
     val item = currentScrobbleItem
@@ -1137,25 +1423,51 @@ internal fun PlayerRuntimeController.emitScrobbleStop(progressPercent: Float? = 
         return
     }
 
-    val provided = progressPercent
-    if (!hasRequestedScrobbleStartForCurrentItem && (provided ?: 0f) < 80f) {
-        logScrobbleDiagnostic("stop_skipped", "reason=no_active_scrobble providedProgress=${provided ?: "none"}")
+    val percent = progressPercent ?: currentPlaybackProgressPercent()
+    if (!shouldSendStopScrobble(
+            hasActiveScrobble = hasRequestedScrobbleStartForCurrentItem,
+            hasStartAboveCompletionBar = hasSentStartAboveCompletionBarForCurrentItem,
+            progressPercent = percent
+        )
+    ) {
+        logScrobbleDiagnostic(
+            "stop_skipped",
+            "reason=policy active=$hasRequestedScrobbleStartForCurrentItem " +
+                "aboveBar=$hasSentStartAboveCompletionBarForCurrentItem progress=$percent"
+        )
         return
     }
 
-    val percent = provided ?: currentPlaybackProgressPercent()
-    logScrobbleDiagnostic("stop_queued", "progress=$percent")
+    // A playback that never had a session of its own finishes a viewing the trackers counted already,
+    // so only the ones that take sessionless reports hear its stop (see `isSessionlessStop`).
+    val sessionless = isSessionlessStop(
+        hasOpenedSession = hasOpenedScrobbleSessionForCurrentItem,
+        hasActiveScrobble = hasRequestedScrobbleStartForCurrentItem,
+        hasStartAboveCompletionBar = hasSentStartAboveCompletionBarForCurrentItem,
+        progressPercent = percent
+    )
+
+    logScrobbleDiagnostic("stop_queued", "progress=$percent sessionless=$sessionless")
     scope.launch(kotlinx.coroutines.NonCancellable) {
-        logScrobbleDiagnostic("stop_dispatching", "progress=$percent")
+        logScrobbleDiagnostic("stop_dispatching", "progress=$percent sessionless=$sessionless")
         val failures = trackingScrobbleCoordinator.scrobble(
             action = TrackingScrobbleAction.STOP,
-            event = TrackingScrobbleEvent(item, percent.toDouble())
+            event = TrackingScrobbleEvent(
+                item,
+                percent.toDouble(),
+                contentEndPercent = currentContentEndPercent(),
+                sessionless = sessionless,
+                hasPlaybackSession = hasOpenedScrobbleSessionForCurrentItem,
+                startProgressPercent = scrobbleStartProgressPercent,
+                playbackId = scrobblePlaybackId
+            )
         )
         logScrobbleDiagnostic("stop_dispatched", "progress=$percent failures=${failures.map { it.providerId.storageId }}")
     }
     scrobbleStartRequestGeneration++
     hasRequestedScrobbleStartForCurrentItem = false
     hasSentScrobbleStartForCurrentItem = false
+    hasSentStartAboveCompletionBarForCurrentItem = false
     logScrobbleDiagnostic("stop_state_reset", "progress=$percent")
 }
 
@@ -1165,6 +1477,10 @@ internal fun PlayerRuntimeController.emitScrobblePause(progressPercent: Float? =
         logScrobbleDiagnostic("pause_skipped", "reason=short_placeholder")
         return
     }
+    if (isPlayingDiscExtra()) {
+        logScrobbleDiagnostic("pause_skipped", "reason=disc_extra")
+        return
+    }
     val item = currentScrobbleItem
     if (item == null) {
         logScrobbleDiagnostic("pause_skipped", "reason=no_scrobble_item")
@@ -1172,44 +1488,72 @@ internal fun PlayerRuntimeController.emitScrobblePause(progressPercent: Float? =
     }
 
     val percent = progressPercent ?: currentPlaybackProgressPercent()
-    if (!shouldSendPauseScrobble(hasRequestedScrobbleStartForCurrentItem, percent)) {
+    if (!shouldSendPauseScrobble(
+            hasActiveScrobble = hasRequestedScrobbleStartForCurrentItem,
+            hasStartAboveCompletionBar = hasSentStartAboveCompletionBarForCurrentItem,
+            progressPercent = percent
+        )
+    ) {
         logScrobbleDiagnostic(
             "pause_skipped",
-            "reason=policy active=$hasRequestedScrobbleStartForCurrentItem progress=$percent"
+            "reason=policy active=$hasRequestedScrobbleStartForCurrentItem " +
+                "aboveBar=$hasSentStartAboveCompletionBarForCurrentItem progress=$percent"
         )
         return
     }
-    logScrobbleDiagnostic("pause_queued", "progress=$percent")
+    // A pause for a playback no session owns: the tracker that took its start above the bar hears
+    // where the user paused; the ones that would read the pause as a finished watch never see it.
+    val sessionless = !hasRequestedScrobbleStartForCurrentItem &&
+        hasSentStartAboveCompletionBarForCurrentItem
+    logScrobbleDiagnostic("pause_queued", "progress=$percent sessionless=$sessionless")
     scope.launch(kotlinx.coroutines.NonCancellable) {
-        logScrobbleDiagnostic("pause_dispatching", "progress=$percent")
+        logScrobbleDiagnostic("pause_dispatching", "progress=$percent sessionless=$sessionless")
         val failures = trackingScrobbleCoordinator.scrobble(
             action = TrackingScrobbleAction.PAUSE,
-            event = TrackingScrobbleEvent(item, percent.toDouble())
+            event = TrackingScrobbleEvent(
+                item,
+                percent.toDouble(),
+                contentEndPercent = currentContentEndPercent(),
+                sessionless = sessionless,
+                hasPlaybackSession = hasOpenedScrobbleSessionForCurrentItem,
+                startProgressPercent = scrobbleStartProgressPercent,
+                playbackId = scrobblePlaybackId
+            )
         )
         logScrobbleDiagnostic("pause_dispatched", "progress=$percent failures=${failures.map { it.providerId.storageId }}")
     }
     scrobbleStartRequestGeneration++
     hasRequestedScrobbleStartForCurrentItem = false
     hasSentScrobbleStartForCurrentItem = false
+    // The resume after this pause reports the watching state again: the start above the bar is no
+    // longer standing for the playback, so the next one is sent.
+    hasSentStartAboveCompletionBarForCurrentItem = false
     logScrobbleDiagnostic("pause_state_reset", "progress=$percent")
 }
 
 internal fun PlayerRuntimeController.emitCompletionScrobbleStop(progressPercent: Float) {
-    if (progressPercent < 80f || hasSentCompletionScrobbleForCurrentItem) return
+    if (progressPercent < TRACKING_COMPLETION_BAR_PERCENT || hasSentCompletionScrobbleForCurrentItem) return
     hasSentCompletionScrobbleForCurrentItem = true
     emitScrobbleStop(progressPercent = progressPercent)
 }
 
 internal fun PlayerRuntimeController.emitStopScrobbleForCurrentProgress() {
+    emitAddonPlayerEvent(AddonPlayerAction.STOP)
     val progressPercent = currentPlaybackProgressPercent()
-    if (!shouldSendStopScrobble(hasRequestedScrobbleStartForCurrentItem, progressPercent)) {
+    if (!shouldSendStopScrobble(
+            hasActiveScrobble = hasRequestedScrobbleStartForCurrentItem,
+            hasStartAboveCompletionBar = hasSentStartAboveCompletionBarForCurrentItem,
+            progressPercent = progressPercent
+        )
+    ) {
         logScrobbleDiagnostic(
             "stop_current_skipped",
-            "reason=policy active=$hasRequestedScrobbleStartForCurrentItem progress=$progressPercent"
+            "reason=policy active=$hasRequestedScrobbleStartForCurrentItem " +
+                "aboveBar=$hasSentStartAboveCompletionBarForCurrentItem progress=$progressPercent"
         )
         return
     }
-    if (progressPercent < 80f) {
+    if (progressPercent < TRACKING_COMPLETION_BAR_PERCENT) {
         emitScrobbleStop(progressPercent = progressPercent)
         return
     }
@@ -1217,23 +1561,36 @@ internal fun PlayerRuntimeController.emitStopScrobbleForCurrentProgress() {
 }
 
 internal fun PlayerRuntimeController.emitPauseScrobbleForCurrentProgress() {
+    emitAddonPlayerEvent(AddonPlayerAction.PAUSE)
     emitScrobblePause(progressPercent = currentPlaybackProgressPercent())
 }
 
 internal fun PlayerRuntimeController.emitSeekScrobbleRestart(progressPercent: Float) {
-    if (progressPercent < 1f || progressPercent >= 80f) return
+    if (progressPercent < 1f || progressPercent >= TRACKING_COMPLETION_BAR_PERCENT) return
     if (isShortPlaceholderStream()) return
     val item = currentScrobbleItem ?: return
     if (!hasRequestedScrobbleStartForCurrentItem) return
     scope.launch {
         trackingScrobbleCoordinator.scrobbleSeek(
             action = TrackingScrobbleAction.STOP,
-            event = TrackingScrobbleEvent(item, progressPercent.toDouble())
+            event = TrackingScrobbleEvent(
+                item,
+                progressPercent.toDouble(),
+                contentEndPercent = currentContentEndPercent(),
+                hasPlaybackSession = hasOpenedScrobbleSessionForCurrentItem,
+                playbackId = scrobblePlaybackId
+            )
         )
         if (isPlaybackCurrentlyPlaying()) {
             trackingScrobbleCoordinator.scrobbleSeek(
                 action = TrackingScrobbleAction.START,
-                event = TrackingScrobbleEvent(item, currentPlaybackProgressPercent().toDouble())
+                event = TrackingScrobbleEvent(
+                    item,
+                    currentPlaybackProgressPercent().toDouble(),
+                    contentEndPercent = currentContentEndPercent(),
+                    hasPlaybackSession = hasOpenedScrobbleSessionForCurrentItem,
+                    playbackId = scrobblePlaybackId
+                )
             )
         }
     }
@@ -1263,6 +1620,7 @@ internal fun PlayerRuntimeController.scheduleProgressSyncAfterSeek() {
     seekProgressSyncJob = scope.launch {
         delay(seekProgressSyncDebounceMs)
         saveWatchProgress()
+        lastAddonPlayerAction?.let { action -> emitAddonPlayerEvent(action, resend = true) }
 
         val progressPercent = currentPlaybackProgressPercent()
         emitSeekScrobbleRestart(progressPercent = progressPercent)
@@ -1276,6 +1634,7 @@ fun PlayerRuntimeController.scheduleHideControls() {
         if (_uiState.value.isPlaying && !_uiState.value.showAudioOverlay &&
             !_uiState.value.showSubtitleOverlay && !_uiState.value.showSubtitleStylePanel &&
             !_uiState.value.showSpeedDialog && !_uiState.value.showMoreDialog &&
+            !_uiState.value.showDiscTitlesDialog &&
             !_uiState.value.showSubtitleDelayOverlay &&
             !_uiState.value.showSubtitleTimingDialog &&
             !_uiState.value.showEpisodesPanel && !_uiState.value.showSourcesPanel &&
@@ -1388,7 +1747,7 @@ internal fun PlayerRuntimeController.schedulePauseOverlay() {
         delay(pauseOverlayDelayMs)
         val s = _uiState.value
         val anyPanelOpen = s.showSubtitleOverlay || s.showSubtitleStylePanel ||
-            s.showSpeedDialog || s.showMoreDialog || s.showEpisodesPanel ||
+            s.showSpeedDialog || s.showMoreDialog || s.showDiscTitlesDialog || s.showEpisodesPanel ||
             s.showSourcesPanel || s.showChaptersPanel || s.showAudioOverlay || s.showStreamInfoOverlay ||
             s.showSubtitleTimingDialog || s.showSubtitleDelayOverlay || s.showPartyPanel
         if (!s.isPlaying && s.pauseOverlayEnabled && s.error == null && !anyPanelOpen) {
@@ -1417,6 +1776,9 @@ fun PlayerRuntimeController.hideControls() {
     _uiState.update { it.copy(showControls = false, showSeekOverlay = false, showMoreDialog = false) }
 }
 
+internal fun Player.isBufferingWithPlayIntent(): Boolean =
+    playbackState == Player.STATE_BUFFERING && playWhenReady
+
 fun PlayerRuntimeController.onEvent(
     event: PlayerEvent,
     showPlaybackControls: Boolean = true,
@@ -1425,14 +1787,24 @@ fun PlayerRuntimeController.onEvent(
         onUserInteraction()
     }
     when (event) {
-        PlayerEvent.OnPlayPause -> {
-            if (isPartyControlLocked) {
+        PlayerEvent.OnPlayPause, is PlayerEvent.OnSetPlaybackPaused -> {
+            val partyControlsLocked = isPartyControlLocked
+            val usingMpv = isUsingMpvEngine()
+            val player = _exoPlayer
+            val bufferingWithPlayIntent = player?.isBufferingWithPlayIntent() == true
+            val canPause = when {
+                partyControlsLocked -> hasActivePlayIntent()
+                usingMpv -> isPlaybackCurrentlyPlaying()
+                else -> player?.isPlaying == true || bufferingWithPlayIntent
+            }
+            if (event is PlayerEvent.OnSetPlaybackPaused && event.paused != canPause) return
+
+            if (partyControlsLocked) {
                 toggleOwnPlayback()
                 return
             }
-            if (isUsingMpvEngine()) {
-                val playing = isPlaybackCurrentlyPlaying()
-                if (playing) {
+            if (usingMpv) {
+                if (canPause) {
                     userPausedManually = true
                     setPlaybackPaused(true)
                     stopProgressUpdates()
@@ -1450,20 +1822,22 @@ fun PlayerRuntimeController.onEvent(
                     scheduleHideControls()
                     emitScrobbleStart()
                 }
-                publishPartyPlayback(paused = playing)
-            } else {
-                _exoPlayer?.let { player ->
-                    if (player.isPlaying) {
-                        userPausedManually = true
-                        player.pause()
-                        schedulePauseOverlay()
-                    } else {
-                        userPausedManually = false
-                        cancelPauseOverlay()
-                        player.play()
+                publishPartyPlayback(paused = canPause)
+            } else if (player != null) {
+                if (canPause) {
+                    userPausedManually = true
+                    player.pause()
+                    if (bufferingWithPlayIntent && hasRenderedFirstFrame) {
+                        emitPauseScrobbleForCurrentProgress()
+                        saveWatchProgress()
                     }
-                    publishPartyPlayback(paused = !player.playWhenReady)
+                    schedulePauseOverlay()
+                } else {
+                    userPausedManually = false
+                    cancelPauseOverlay()
+                    player.play()
                 }
+                publishPartyPlayback(paused = !player.playWhenReady)
             }
             if (showPlaybackControls) showControlsTemporarily()
         }
@@ -1915,6 +2289,7 @@ fun PlayerRuntimeController.onEvent(
             filterSourceStreamsByAddon(event.addonName)
         }
         is PlayerEvent.OnSourceStreamSelected -> {
+            beginStreamFallbackSession(event.stream, _uiState.value.sourceFilteredStreams.ifEmpty { _uiState.value.sourceAllStreams })
             switchToSourceStream(event.stream)
         }
         PlayerEvent.OnDismissTransientOverlay -> {
@@ -1925,13 +2300,26 @@ fun PlayerRuntimeController.onEvent(
                     showSubtitleStylePanel = false,
                     showSubtitleTimingDialog = false,
                     showSpeedDialog = false,
+                    showDiscTitlesDialog = false,
                     showSubtitleDelayOverlay = false,
                     showMoreDialog = false
                 )
             }
             scheduleHideControls()
         }
+        PlayerEvent.OnShowDiscTitles -> {
+            _uiState.update {
+                it.copy(
+                    showDiscTitlesDialog = true,
+                    showMoreDialog = false,
+                    showControls = true
+                )
+            }
+            loadDiscTitleLanguages()
+        }
+        is PlayerEvent.OnSelectDiscTitle -> selectDiscTitle(event.name)
         PlayerEvent.OnRetry -> {
+            cancelStreamFallback()
             hasRenderedFirstFrame = false
             endDetectionArmed = false
             mpvEofSeenClear = false
@@ -2025,54 +2413,76 @@ fun PlayerRuntimeController.onEvent(
         PlayerEvent.OnStillWatchingContinue -> onStillWatchingContinue()
         PlayerEvent.OnDismissStillWatchingPrompt -> onDismissStillWatchingPrompt()
         is PlayerEvent.OnSetSubtitleSize -> {
-            scope.launch { playerSettingsDataStore.setSubtitleSize(event.size) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleSize(event.size, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleHdrBrightness -> {
             scope.launch { playerSettingsDataStore.setSubtitleHdrBrightness(event.brightness) }
         }
         is PlayerEvent.OnSetSubtitleTextColor -> {
             val editingHdr = _uiState.value.isEditingHdrSubtitleStyle
+            val ass = _uiState.value.isAssSubtitleStyleActive
             scope.launch {
                 if (editingHdr) {
                     playerSettingsDataStore.setSubtitleHdrTextColor(event.color)
                 } else {
-                    playerSettingsDataStore.setSubtitleTextColor(event.color)
+                    playerSettingsDataStore.setSubtitleTextColor(event.color, ass = ass)
                 }
             }
         }
         is PlayerEvent.OnSetSubtitleBold -> {
-            scope.launch { playerSettingsDataStore.setSubtitleBold(event.bold) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleBold(event.bold, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleOutlineEnabled -> {
-            scope.launch { playerSettingsDataStore.setSubtitleOutlineEnabled(event.enabled) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleOutlineEnabled(event.enabled, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleOutlineColor -> {
-            scope.launch { playerSettingsDataStore.setSubtitleOutlineColor(event.color) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleOutlineColor(event.color, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleVerticalOffset -> {
-            scope.launch { playerSettingsDataStore.setSubtitleVerticalOffset(event.offset) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleVerticalOffset(event.offset, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleFont -> {
-            scope.launch { playerSettingsDataStore.setSubtitleFontId(event.fontId) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleFontId(event.fontId, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleBackgroundColor -> {
-            scope.launch { playerSettingsDataStore.setSubtitleBackgroundColor(event.color) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleBackgroundColor(event.color, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleBackgroundRadius -> {
-            scope.launch { playerSettingsDataStore.setSubtitleBackgroundRadius(event.radius) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleBackgroundRadius(event.radius, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleShadowEnabled -> {
-            scope.launch { playerSettingsDataStore.setSubtitleShadowEnabled(event.enabled) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleShadowEnabled(event.enabled, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleShadowOpacity -> {
-            scope.launch { playerSettingsDataStore.setSubtitleShadowOpacity(event.opacity) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleShadowOpacity(event.opacity, ass = ass) }
         }
         is PlayerEvent.OnSetSubtitleShadowSize -> {
-            scope.launch { playerSettingsDataStore.setSubtitleShadowSize(event.size) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch { playerSettingsDataStore.setSubtitleShadowSize(event.size, ass = ass) }
+        }
+        is PlayerEvent.OnSetSubtitleCustomizeAss -> {
+            scope.launch { playerSettingsDataStore.setSubtitleCustomizeAss(event.enabled) }
         }
         PlayerEvent.OnResetSubtitleDefaults -> {
             val editingHdr = _uiState.value.isEditingHdrSubtitleStyle
-            scope.launch { playerSettingsDataStore.resetSubtitleAppearance(resetHdrText = editingHdr) }
+            val ass = _uiState.value.isAssSubtitleStyleActive
+            scope.launch {
+                if (ass) {
+                    playerSettingsDataStore.resetAssSubtitleAppearance()
+                } else {
+                    playerSettingsDataStore.resetSubtitleAppearance(resetHdrText = editingHdr)
+                }
+            }
         }
         PlayerEvent.OnToggleAspectRatio -> {
             val state = _uiState.value
@@ -2140,6 +2550,22 @@ fun PlayerRuntimeController.onEvent(
             )
             switchToInternalPlayerEngine(InternalPlayerEngine.MVP_PLAYER, reason = "user-error-dialog-switch-to-mpv")
         }
+        PlayerEvent.OnPlayWithoutAudio -> {
+            _uiState.update {
+                it.copy(
+                    canPlayWithoutAudio = false,
+                    error = null,
+                    isBuffering = true,
+                    showLoadingOverlay = true,
+                    showPauseOverlay = false
+                )
+            }
+            pendingAudioPcmFallbackRebuild = true
+            audioDisabledForcedStreamUrls.add(currentStreamUrl)
+            retryCurrentStreamWithAudioDisabled(
+                _exoPlayer?.currentPosition ?: _playbackTimeline.value.currentPosition
+            )
+        }
         PlayerEvent.OnShowStreamInfo -> {
             val info = buildStreamInfoData()
             _uiState.update {
@@ -2186,6 +2612,27 @@ internal fun PlayerRuntimeController.buildStreamInfoData(): StreamInfoData {
     val videoCodec = activeVideoFormat?.let { format ->
         CustomDefaultTrackNameProvider.resolveCodecName(format.sampleMimeType, format.codecs)
     } ?: currentVideoCodec
+    val videoDolbyVisionInfo = if (currentInternalPlayerEngine == InternalPlayerEngine.EXOPLAYER) {
+        val effectiveMime = activeVideoFormat?.sampleMimeType ?: currentVideoTrackMimeType
+        val effectiveCodecs = activeVideoFormat?.codecs ?: currentVideoTrackCodecs
+        val effectiveColorTransfer =
+            activeVideoFormat?.colorInfo?.colorTransfer ?: currentVideoTrackColorTransfer
+        DolbyVisionMetadataFormatter.formatStreamInfoLabel(
+            rpuMetadata = DolbyVisionConversionStats.getLastRpuMetadata(),
+            sourceProfile = DolbyVisionConversionStats.getLastSourceProfile(),
+            blSignalCompatibilityId = DolbyVisionConversionStats.getLastBlSignalCompatibilityId(),
+            activeVideoMimeType = effectiveMime,
+            activeVideoCodecs = effectiveCodecs,
+            colorTransfer = effectiveColorTransfer,
+            convertedToDv81 = DoviBridge.getConversionSuccessCount() > 0L ||
+                DolbyVisionConversionStats.getCodecStringRewriteCount() > 0L,
+            playingBaseLayerFallback = isMapDv7ToHevcActiveForCurrentPlayback,
+            conversionMode = DolbyVisionConversionStats.getLastSelectedConversionMode(),
+            activeVideoDecoderName = currentVideoDecoderName
+        )
+    } else {
+        null
+    }
 
     return StreamInfoData(
         addonName = currentAddonName,
@@ -2195,6 +2642,7 @@ internal fun PlayerRuntimeController.buildStreamInfoData(): StreamInfoData {
         filename = currentFilename,
         fileSize = currentVideoSize,
         videoCodec = videoCodec,
+        videoDolbyVisionInfo = videoDolbyVisionInfo,
         videoWidth = videoWidth,
         videoHeight = videoHeight,
         videoFrameRate = state.detectedFrameRate.takeIf { it > 0f },

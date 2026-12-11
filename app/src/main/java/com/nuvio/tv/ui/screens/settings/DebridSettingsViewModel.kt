@@ -151,6 +151,10 @@ class DebridSettingsViewModel @Inject constructor(
         update { dataStore.resetStreamTemplates() }
     }
 
+    fun setFormatServerResults(enabled: Boolean) {
+        update { dataStore.setFormatServerResults(enabled) }
+    }
+
     fun setInstantPlaybackPreparationEnabled(enabled: Boolean) {
         val nextLimit = if (enabled) {
             DEBRID_PREPARE_INSTANT_PLAYBACK_DEFAULT_LIMIT
@@ -263,8 +267,14 @@ class DebridSettingsViewModel @Inject constructor(
             DebridProviders.PREMIUMIZE_ID -> {
                 val clientId = premiumizeClientIdOrThrow()
                 val response = premiumizeApi.startDeviceAuthorization(clientId = clientId)
-                val data = response.body()?.takeIf { response.isSuccessful } ?: return null
-                val deviceCode = data.deviceCode?.takeIf { it.isNotBlank() } ?: return null
+                // Live TV fork: say what Premiumize answered instead of a generic failure.
+                val data = response.body()?.takeIf { response.isSuccessful }
+                    ?: throw IllegalStateException(
+                        "Premiumize said: " + (runCatching { response.errorBody()?.string() }.getOrNull()
+                            ?.takeIf { it.isNotBlank() }?.take(200) ?: "HTTP ${response.code()}")
+                    )
+                val deviceCode = data.deviceCode?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalStateException("Premiumize said: no sign-in code was returned (check the client ID).")
                 val userCode = data.userCode?.takeIf { it.isNotBlank() } ?: return null
                 val verificationUrl = data.verificationUri?.takeIf { it.isNotBlank() } ?: return null
                 DebridDeviceAuthorization(
@@ -391,6 +401,7 @@ data class DebridSettingsUiState(
     val streamPreferences: DebridStreamPreferences = DebridStreamPreferences(),
     val streamNameTemplate: String = "",
     val streamDescriptionTemplate: String = "",
+    val formatServerResults: Boolean = false,
     val isFormatterQrModeActive: Boolean = false,
     val formatterQrCodeBitmap: Bitmap? = null,
     val formatterServerUrl: String? = null,
@@ -456,7 +467,8 @@ data class DebridSettingsUiState(
         streamCodecFilter = settings.streamCodecFilter,
         streamPreferences = settings.streamPreferences,
         streamNameTemplate = settings.streamNameTemplate,
-        streamDescriptionTemplate = settings.streamDescriptionTemplate
+        streamDescriptionTemplate = settings.streamDescriptionTemplate,
+        formatServerResults = settings.formatServerResults
     )
 }
 

@@ -53,6 +53,8 @@ data class LastPlaybackDiagnostics(
     val dv7DoviSuccess: Int = 0,
     val dv7DoviSignalRewrites: Int = 0,
     val dvSourceProfile: String? = null,
+    val dvEnhancementLayer: String? = null, // "MEL" or "FEL" for Profile 7
+    val dvCmVersion: String? = null,        // "CMv2.9" or "CMv4.0"
     // Set only when a profile 5 or 7 source actually finished converting, so the card can report
     // the last real conversion rather than every playback that merely considered one.
     val dvConvertEndedAtMs: Long = 0L,
@@ -75,9 +77,9 @@ data class LastPlaybackDiagnostics(
      */
     fun toJson(): String = JSONObject().apply {
         put("timestampMs", timestampMs)
-        put("host", host)
-        put("streamUrl", streamUrl ?: JSONObject.NULL)
-        put("headersJson", headersJson ?: JSONObject.NULL)
+        put("host", if (isStalkerPlayback) "stalker" else host)
+        put("streamUrl", if (isStalkerPlayback) JSONObject.NULL else streamUrl ?: JSONObject.NULL)
+        put("headersJson", if (isStalkerPlayback) JSONObject.NULL else headersJson ?: JSONObject.NULL)
         put("videoBitrate", videoBitrate)
         put("durationMs", durationMs)
         put("hdrCapsKnown", hdrCapsKnown)
@@ -101,14 +103,19 @@ data class LastPlaybackDiagnostics(
         put("dv7DoviSuccess", dv7DoviSuccess)
         put("dv7DoviSignalRewrites", dv7DoviSignalRewrites)
         put("dvSourceProfile", dvSourceProfile ?: JSONObject.NULL)
+        put("dvEnhancementLayer", dvEnhancementLayer ?: JSONObject.NULL)
+        put("dvCmVersion", dvCmVersion ?: JSONObject.NULL)
         put("dvConvertEndedAtMs", dvConvertEndedAtMs)
         put("videoResolution", videoResolution ?: JSONObject.NULL)
         put("videoCodec", videoCodec ?: JSONObject.NULL)
         put("videoHdrType", videoHdrType ?: JSONObject.NULL)
         put("rebufferCount", rebufferCount)
         put("rebufferTotalMs", rebufferTotalMs)
-        put("result", result)
+        put("result", if (isStalkerPlayback && result !in setOf("Pending", "Played")) "Stalker playback failed" else result)
     }.toString()
+
+    private val isStalkerPlayback: Boolean
+        get() = host.equals("stalker", ignoreCase = true) || isStalkerPlaybackAddress(streamUrl)
 
     companion object {
         val EMPTY = LastPlaybackDiagnostics()
@@ -147,6 +154,8 @@ data class LastPlaybackDiagnostics(
                 dv7DoviSuccess = o.optInt("dv7DoviSuccess", 0),
                 dv7DoviSignalRewrites = o.optInt("dv7DoviSignalRewrites", 0),
                 dvSourceProfile = o.optString("dvSourceProfile", "").let { if (it.isBlank() || it == "null") null else it },
+                dvEnhancementLayer = o.optString("dvEnhancementLayer", "").let { if (it.isBlank() || it == "null") null else it },
+                dvCmVersion = o.optString("dvCmVersion", "").let { if (it.isBlank() || it == "null") null else it },
                 dvConvertEndedAtMs = o.optLong("dvConvertEndedAtMs", 0L),
                 videoResolution = o.optString("videoResolution", "").let { if (it.isBlank() || it == "null") null else it },
                 videoCodec = o.optString("videoCodec", "").let { if (it.isBlank() || it == "null") null else it },
@@ -154,7 +163,11 @@ data class LastPlaybackDiagnostics(
                 rebufferCount = o.optInt("rebufferCount", 0),
                 rebufferTotalMs = o.optLong("rebufferTotalMs", 0L),
                 result = o.optString("result", "Pending")
-            )
+            ).let { value ->
+                if (value.isStalkerPlayback) value.copy(host = "stalker", streamUrl = null, headersJson = null,
+                    result = if (value.result in setOf("Pending", "Played")) value.result else "Stalker playback failed")
+                else value
+            }
         } catch (e: Exception) {
             EMPTY
         }

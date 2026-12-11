@@ -1,9 +1,12 @@
 package com.nuvio.tv.core.profile
 
 import android.content.Context
+import android.util.Log
+import com.nuvio.vpn.android.VpnPlaybackProtection
 import com.nuvio.tv.R
 import com.nuvio.tv.data.local.ProfileDataStore
 import com.nuvio.tv.data.local.ProfileDataStoreFactory
+import com.nuvio.tv.data.watchstats.WatchStatsRepository
 import com.nuvio.tv.domain.model.UserProfile
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
@@ -13,9 +16,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import java.io.File
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -24,7 +29,8 @@ class ProfileManager @Inject constructor(
     private val profileDataStore: ProfileDataStore,
     private val factory: ProfileDataStoreFactory,
     private val credentialStores: Set<@JvmSuppressWildcards ProfileScopedCredentialStore>,
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val watchStats: WatchStatsRepository,
 ) {
     companion object {
         const val MAX_PROFILES = 6
@@ -33,6 +39,7 @@ class ProfileManager @Inject constructor(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val activeProfileId: StateFlow<Int> = profileDataStore.activeProfileId
+        .onEach { VpnPlaybackProtection.setActiveUserProfile(it) }
         .stateIn(scope, SharingStarted.Eagerly, 1)
 
     val activeProfileReady: StateFlow<Boolean> = profileDataStore.activeProfileId
@@ -91,13 +98,26 @@ class ProfileManager @Inject constructor(
         usesPrimaryPlugins: Boolean = false,
         avatarId: String? = null
     ): UserProfile? {
+        val profile = newProfile(name, avatarColorHex, usesPrimaryAddons, usesPrimaryPlugins, avatarId)
+            ?: return null
+        return addProfile(profile)
+    }
+
+    /** The profile [createProfile] would add next (the first free slot), without adding it; null when full. */
+    fun newProfile(
+        name: String,
+        avatarColorHex: String,
+        usesPrimaryAddons: Boolean = false,
+        usesPrimaryPlugins: Boolean = false,
+        avatarId: String? = null
+    ): UserProfile? {
         val current = profiles.value
         if (current.size >= MAX_PROFILES) return null
 
         val usedIds = current.map { it.id }.toSet()
         val nextId = (2..MAX_PROFILES).firstOrNull { it !in usedIds } ?: return null
 
-        val profile = UserProfile(
+        return UserProfile(
             id = nextId,
             name = name.trim().ifEmpty { context.getString(R.string.profile_default_name, nextId) },
             avatarColorHex = avatarColorHex,
@@ -105,9 +125,20 @@ class ProfileManager @Inject constructor(
             usesPrimaryPlugins = usesPrimaryPlugins,
             avatarId = avatarId
         )
-        factory.markProfileCreated(nextId)
+    }
+
+    /** Adds [profile] (made by [newProfile]) on this TV; null when its slot was taken meanwhile. */
+    suspend fun addProfile(profile: UserProfile): UserProfile? {
+        val current = profiles.value
+        if (current.size >= MAX_PROFILES) return null
+        if (current.any { it.id == profile.id }) {
+            // Already here, e.g. a refresh from the account brought it in after the account accepted it.
+            profileDataStore.upsertProfile(profile)
+            return profile
+        }
+        factory.markProfileCreated(profile.id)
         profileDataStore.upsertProfile(profile)
-        profiles.first { entries -> entries.any { it.id == nextId } }
+        profiles.first { entries -> entries.any { it.id == profile.id } }
         return profile
     }
 
@@ -134,6 +165,11 @@ class ProfileManager @Inject constructor(
 
     private suspend fun removeLocalProfileData(id: Int) {
         if (id == 1) return
+        try {
+            watchStats.clearProfile(id)
+        } catch (failure: IOException) {
+            Log.w("ProfileManager", "Could not clear watch stats before removing profile data", failure)
+        }
         credentialStores.forEach { store -> store.removeProfile(id) }
         deleteProfileDataAsync(id)
     }
@@ -147,6 +183,7 @@ class ProfileManager @Inject constructor(
     private suspend fun deleteProfileDataAsync(profileId: Int) = withContext(Dispatchers.IO) {
         if (profileId == 1) return@withContext
 
+        VpnPlaybackProtection.removeUserProfile(profileId)
         factory.clearProfile(profileId)
 
         val suffixWithExtension = "_p${profileId}.preferences_pb"

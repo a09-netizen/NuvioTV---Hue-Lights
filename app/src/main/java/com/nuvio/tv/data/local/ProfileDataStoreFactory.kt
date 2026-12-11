@@ -14,6 +14,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -72,11 +73,26 @@ class ProfileDataStoreFactory @Inject constructor(
         "torrent_settings",
         "tv_channel_prefs"
     )
+    private val localOnlyNonSyncedFeatureNames = setOf(
+        PlayerSettingsDataStore.DIAGNOSTICS_FEATURE
+    )
 
     /** Set of DataStore file names that were reset due to corruption during this session. */
     val corruptedFileNames: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-    fun get(profileId: Int, featureName: String): DataStore<Preferences> {
+    private val sharingStores = ConcurrentHashMap<String, DataStore<Preferences>>()
+    private val sharingLocks = ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+    fun get(profileId: Int, featureName: String): DataStore<Preferences> = sharingStores.getOrPut("$featureName:$profileId") {
+        com.nuvio.tv.settings.sharing.SharingScopedStore(getRaw(profileId, featureName), { getShared(featureName) },
+            profileId, "profile:$featureName", sharingLocks.getOrPut(featureName) { kotlinx.coroutines.sync.Mutex() })
+    }
+
+    internal fun getShared(featureName:String):DataStore<Preferences> = synchronized(lock) {
+        val fileName="${featureName}_shared"
+        cache[fileName]?.store ?: createAndCache(fileName).store
+    }
+
+    internal fun getRaw(profileId: Int, featureName: String): DataStore<Preferences> {
         val fileName = if (profileId == 1) featureName else "${featureName}_p$profileId"
         synchronized(lock) {
             cache[fileName]?.let { return it.store }
@@ -87,18 +103,31 @@ class ProfileDataStoreFactory @Inject constructor(
     suspend fun clearProfile(profileId: Int) {
         if (profileId == 1) return
         deletedProfileIds.add(profileId)
+        if(com.nuvio.tv.settings.sharing.SharingPolicy.initialized) {
+            val rules=com.nuvio.tv.settings.sharing.SharingPolicy.current
+            val next=rules.withoutProfile(profileId)
+            if(next.encode()!=rules.encode()) com.nuvio.tv.settings.sharing.SharingPolicy.save(next,rules.revision)
+        }
+        sharingStores.keys.removeAll { it.endsWith(":$profileId") }
         val suffix = "_p$profileId"
         val keysToRemove = synchronized(lock) {
             cache.keys.filter { it.endsWith(suffix) }
         }
         for (key in keysToRemove) {
-            val scoped = synchronized(lock) { cache.remove(key) } ?: continue
+            val scoped = synchronized(lock) { cache[key] } ?: continue
             runCatching { scoped.store.edit { it.clear() } }
             // Cancel the scope so DataStore releases the file from its active-files
-            // registry. Wait for completion before any subsequent get() can create
-            // a fresh DataStore for the same path.
-            scoped.job.cancel()
-            scoped.job.join()
+            // registry. Keep the entry in `cache` until `job.join()` finishes so no
+            // concurrent `get()` can create a second DataStore for the same path.
+            withContext(NonCancellable) {
+                scoped.job.cancel()
+                scoped.job.join()
+                synchronized(lock) {
+                    if (cache[key] === scoped) {
+                        cache.remove(key)
+                    }
+                }
+            }
         }
     }
 
@@ -107,6 +136,7 @@ class ProfileDataStoreFactory @Inject constructor(
         cachedStores.values.forEach { scoped ->
             runCatching { scoped.store.edit { it.clear() } }
         }
+        sharingStores.clear()
         deletedProfileIds.clear()
         corruptedFileNames.clear()
 
@@ -131,6 +161,11 @@ class ProfileDataStoreFactory @Inject constructor(
         val dataStoreName = fileName.removeSuffix(".preferences_pb")
         return dataStoreName !in retainedStandaloneDataStoreNames
     }
+
+    private fun isLocalOnlyNonSyncedDataStore(fileName: String): Boolean =
+        localOnlyNonSyncedFeatureNames.any { feature ->
+            fileName == feature || fileName.startsWith("${feature}_p")
+        }
 
     private fun createAndCache(fileName: String): ScopedDataStore {
         val job = SupervisorJob()
@@ -162,7 +197,9 @@ class ProfileDataStoreFactory @Inject constructor(
                     recovered
                 } else {
                     Log.e("ProfileDataStoreFactory", "DataStore shadow copy unavailable ($fileName) — resetting to empty preferences")
-                    corruptedFileNames.add(fileName)
+                    if (!isLocalOnlyNonSyncedDataStore(fileName)) {
+                        corruptedFileNames.add(fileName)
+                    }
                     emptyPreferences()
                 }
             },

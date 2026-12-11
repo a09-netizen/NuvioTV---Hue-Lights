@@ -134,7 +134,21 @@ class HomePosterWatchedTest {
             cwEnrichmentCache = cwEnrichmentCache,
             profileManager = profileManager,
             tvRecommendationManager = mockk(relaxed = true),
-            serverCatalog = mockk(relaxed = true)
+            simklSyncRepository = mockk(relaxed = true),
+            simklRewatchWriter = mockk(relaxed = true),
+            serverCatalog = mockk(relaxed = true),
+            calendarRepository = mockk(relaxed = true) {
+                every { premieres } returns kotlinx.coroutines.flow.flowOf(emptyList())
+                every { premiereRefreshIds } returns kotlinx.coroutines.flow.flowOf(emptySet())
+            },
+            trailerPlayerPool = mockk(relaxed = true),
+            backgroundTrailerController = mockk(relaxed = true),
+            homeLiveRows = mockk(relaxed = true) {
+                every { shownRows } returns MutableStateFlow(emptyList())
+                every { names } returns MutableStateFlow(emptyMap())
+                every { emptyRowIds } returns MutableStateFlow(emptySet())
+                every { vodRows } returns MutableStateFlow(emptyMap())
+            }
         )
         viewModel.startupGracePeriodActive = false
         viewModel.currentTmdbSettings = TmdbSettings(enabled = false)
