@@ -240,7 +240,7 @@ fun SettingsScreen(
             isEssentialMode = isEssentialMode,
             isDebugBuild = BuildConfig.IS_DEBUG_BUILD,
             isWatchPartyAvailable = isWatchPartyAvailable
-        )
+        ).filterNot { it == SettingsCategory.VPN }
     }
     val visibleSections = visibleCategories.map { category -> settingsSectionSpec(category) }
 

@@ -517,7 +517,7 @@ data class LiveTvSettings(
     /** A red outline around the channel you're watching, in the guide's channel list. */
     val markPlayingChannel: Boolean = true,
     val showChannelLogos: Boolean = true,
-    val showPreview: Boolean = true,
+    val showPreview: Boolean = false,
     val showProgramDetails: Boolean = true,
     val showFavoritesGroup: Boolean = true,
     val showRecentGroup: Boolean = true,
@@ -545,12 +545,12 @@ data class LiveTvSettings(
     val infoBannerSeconds: Int = 5,
     val playlistRefreshHours: Int = 24,
     val epgRefreshHours: Int = 12,
-    val epgPastHours: Int = 24,
-    val epgFutureDays: Int = 3,
+    val epgPastHours: Int = 6,
+    val epgFutureDays: Int = 1,
     val use24HourClock: Boolean = false,
     val autoReconnect: Boolean = true,
     /** A channel that won't play: switch to another channel by the same name (from another group or playlist). */
-    val autoBackupChannel: Boolean = true,
+    val autoBackupChannel: Boolean = false,
     /**
      * Leaves out stray playlist entries: in a playlist whose links say what each entry is
      * (/live/, /movie/, /series/), an entry with no such marker that's named like an episode
@@ -558,7 +558,7 @@ data class LiveTvSettings(
      */
     val hideStrayEntries: Boolean = true,
     /** Catch-up replays saved to the device while they play, for instant skipping. */
-    val catchupCache: Boolean = true,
+    val catchupCache: Boolean = false,
     val channelSort: ChannelSort = ChannelSort.PLAYLIST,
     /** Fill the focused cell with the accent color instead of outlining it. */
     val solidHighlight: Boolean = false,
@@ -576,7 +576,7 @@ data class LiveTvSettings(
     val onDemandSearchOnDemand: Boolean = true,
     val showAllChannelsGroup: Boolean = true,
     /** When Live TV opens, start the last channel in the preview window and highlight it. */
-    val resumeLastInPreview: Boolean = true,
+    val resumeLastInPreview: Boolean = false,
     /** Show how many channels each group has in the guide's group list. */
     val showGroupCounts: Boolean = true,
     /** Smaller info panel and preview at the top of the guide, so more channels fit. */

@@ -143,8 +143,8 @@ android {
             .get()
         minSdk = 24
         targetSdk = 36
-        versionCode = 1086
-        versionName = "1.3.0"
+        versionCode = 1087
+        versionName = "1.3.1"
         // Faster Rewind Anytime start (picture first, rewind history saved alongside): on in every
         // build; -PfastTsRewind=false turns it off.
         buildConfigField("boolean", "FAST_TS_REWIND",
@@ -447,7 +447,7 @@ if (livetvIsTestBuild) {
 androidComponents {
     onVariants(selector().withBuildType("debug")) { variant ->
         val isPlaystore = variant.productFlavors.any { it.second == "playstore" }
-        variant.applicationId.set(if (isPlaystore) "com.nuvio.appdebug" else "com.nuvio.tv")
+        variant.applicationId.set(if (isPlaystore) "com.nuvio.appdebug" else "com.nuviodebug.com")
     }
     onVariants(selector().withBuildType("release")) { variant ->
         val isPlaystore = variant.productFlavors.any { it.second == "playstore" }

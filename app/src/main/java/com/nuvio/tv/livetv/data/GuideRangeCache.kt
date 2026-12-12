@@ -8,8 +8,8 @@ import java.util.IdentityHashMap
  * Accessed under the repository's range mutex. The database remains the complete guide.
  */
 internal class GuideRangeCache(
-    private val maxChannels: Int = 400,
-    private val maxPrograms: Int = 80_000
+    private val maxChannels: Int = 60,
+    private val maxPrograms: Int = 4_000
 ) {
     data class Window(val from: Long, val to: Long) {
         fun contains(from: Long, to: Long) = from >= this.from && to <= this.to

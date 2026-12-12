@@ -5,6 +5,21 @@ Every release increments `versionCode` and `versionName` in `app/build.gradle.kt
 
 ---
 
+## [v1.3.1] - 2026-12-12 (`versionCode: 1087`)
+
+### Fixed & Optimized (Low-RAM IPTV, No Built-In VPN, No Multi-Guide, In-Place Update Fix)
+- **Fixed In-Place Update Package ID (`app/build.gradle.kts`):** Restored `applicationId = "com.nuviodebug.com"` for `fullDebug` builds so `v1.3.1` updates directly over `v1.2.5` and earlier releases instead of installing as a separate app.
+- **Removed WireGuard & OpenVPN Engines Completely (`vpn-android/`):** Stripped all native OpenVPN C++ libraries, Go WireGuard binaries, `:wireguard_sdk` background process, `VpnConnectionService`, `VpnInitializationProvider`, and VPN settings UI — replaced with zero-overhead direct pass-throughs for smaller APKs, faster startup, and lower RAM usage.
+- **Removed Multi-Guide (`LiveTvRepository.kt`, `LiveTvSettingsContent.kt`):** Disabled external/multi-guide XMLTV sources and cross-playlist guide merging so each playlist uses only its own built-in EPG.
+- **Optimized IPTV for Low-RAM Devices (`GuideRangeCache.kt`, `MemoryPressure.kt`, `LiveTvModels.kt`, `LiveTvStartup.kt`):**
+  - Cut in-memory EPG cache from `400 channels / 80,000 programs` down to `60 channels / 4,000 programs`.
+  - Lowered proactive memory trim threshold from `85%` to `68%` heap.
+  - Stopped eager background Live TV playlist/EPG preloading on Home startup (Live TV loads on-demand when opened).
+  - Set lighter defaults for low-RAM boxes (`showPreview = false`, `resumeLastInPreview = false`, `epgPastHours = 6`, `epgFutureDays = 1`, `catchupCache = false`, `autoBackupChannel = false`).
+- **Custom Fork README & Clean Release Notes (`README.md`):** Replaced copied upstream README with documentation specific to `a09-netizen/NuvioTV---Hue-Lights`.
+
+---
+
 ## [v1.3.0] - 2026-12-10 (`versionCode: 1086`)
 
 ### Major Update: Merged Official `NuvioTV 1.2.0-beta.6` + `NuvioPlusIPTV 1.2.0-beta.6.2` (Native Xtream Codes / IPTV) + Ambient Light Sync for Live TV

@@ -551,22 +551,6 @@ internal fun LiveTvSettingsContent(
                         leadingIcon = Icons.Default.Add,
                         onClick = { dialog = LiveDialog.AddFromAddon }
                     )
-                    SubHeading(context.getString(R.string.iptv_settings_tv_guides_epg))
-                    epgs.forEach { e ->
-                        SettingsActionRow(
-                            title = e.name,
-                            subtitle = sourceStatus(context, e.enabled, e.lastUpdatedMs, e.lastError, context.resources.getQuantityString(R.plurals.iptv_settings_program_count, e.programCount, e.programCount)),
-                            value = if (e.enabled) context.getString(R.string.iptv_settings_on) else context.getString(R.string.playback_afr_off),
-                            leadingIcon = Icons.Default.Link,
-                            onClick = { dialog = LiveDialog.EpgActions(e) }
-                        )
-                    }
-                    SettingsActionRow(
-                        title = context.getString(R.string.iptv_settings_add_epg_source),
-                        subtitle = context.getString(R.string.iptv_settings_extra_tv_listings_from_an_xmltv_link_ending),
-                        leadingIcon = Icons.Default.Add,
-                        onClick = { dialog = LiveDialog.AddEpg }
-                    )
                     SubHeading(context.getString(R.string.iptv_settings_updates))
                     SettingsActionRow(
                         title = context.getString(R.string.iptv_settings_update_everything_now),
@@ -2240,10 +2224,7 @@ internal fun LiveTvSettingsContent(
                     close()
                 } else null,
                 // Time shifts for this playlist: its built-in guide, and its catch-up.
-                // Which guides this playlist's channels get their listings from.
-                guidesValue(context, d.source, playlists, epgs, viewModel.playlistsWithOwnGuide(playlists))?.let {
-                    context.getString(R.string.iptv_settings_guides_value, it) to { dialog = LiveDialog.PlaylistGuides(d.source.id) }
-                },
+                // Single-guide mode: each playlist uses its own built-in guide only.
                 (context.getString(R.string.iptv_settings_guide_shift_value, offsetLabel(context, d.source.guideShiftMinutes))).takeIf { d.source.liveEnabled }?.let {
                     it to { dialog = LiveDialog.PlaylistGuideShift(d.source) }
                 },

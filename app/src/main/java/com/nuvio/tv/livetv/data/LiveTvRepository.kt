@@ -2508,23 +2508,10 @@ class LiveTvRepository @Inject constructor(
         val targets = mutableListOf<EpgTarget>()
         // Guide link -> the playlists that bring it as their own (built-in) guide.
         val ownersByUrl = HashMap<String, MutableSet<String>>()
-        // A guide added on its own from the same server as a playlist (often that playlist's own
-        // guide link) is asked for with that playlist's user agent, like the playlist itself:
-        // some servers answer a different user agent with a different (or empty) guide.
+        // Low-RAM single-guide mode: skip extra external multi-guide XMLTV sources so each
+        // playlist uses only its own built-in EPG without cross-playlist multi-guide merging.
         val allPlaylists = prefs.currentPlaylists()
-        fun hostOf(u: String) = runCatching { java.net.URI(u.trim()).host?.lowercase() }.getOrNull()
-        prefs.currentEpgSources().filter { it.enabled && it.url.isNotBlank() }.forEach { src ->
-            val host = hostOf(src.url)
-            val borrowed = if (src.userAgent.isNotBlank()) "" else allPlaylists.firstOrNull { pl ->
-                pl.effectiveUserAgent.isNotBlank() && host != null &&
-                    hostOf(if (pl.isXtream) pl.xtreamBase() else pl.url) == host
-            }?.effectiveUserAgent.orEmpty()
-            // Its own user agent first, then its playlist's, then the one that worked last time.
-            val ua = src.userAgent.ifBlank { borrowed }.ifBlank { src.fallbackUserAgent }
-            targets += EpgTarget(src.id, src.id, src.name, src.url, ua, shiftMs = src.shiftMinutes * 60_000L,
-                autoAgent = src.userAgent.isBlank() && borrowed.isBlank())
-        }
-        val playlists = prefs.currentPlaylists().filter { it.liveEnabled && it.useEmbeddedEpg }
+        val playlists = allPlaylists.filter { it.liveEnabled && it.useEmbeddedEpg }
         for (pl in playlists) {
             if (pl.isAddon) {
                 // The add-on's own guide, when its list has one (Stremio's native EPG).
@@ -2543,7 +2530,7 @@ class LiveTvRepository @Inject constructor(
             val urls = mutableListOf<String>()
             pl.xtreamEpgUrl()?.let { urls += it }
             urls += embeddedEpgUrls[pl.id].orEmpty()
-            urls.distinctBy { guideKey(it) }.forEach { link ->
+            urls.distinctBy { guideKey(it) }.take(1).forEach { link ->
                 // The same guide as one already in the list (even written differently): that one
                 // is this playlist's built-in guide too, so it isn't downloaded and read twice.
                 val existing = targets.firstOrNull { !it.url.startsWith("stalker:") && !it.url.startsWith("addon:") && it.url.isNotBlank() && guideKey(it.url) == guideKey(link) }
@@ -2568,8 +2555,7 @@ class LiveTvRepository @Inject constructor(
         val users = HashMap<String, Set<String>>()
         for (t in targets) {
             val owners = if (t.url.startsWith("stalker:") || t.url.startsWith("addon:")) setOfNotNull(t.playlistId) else ownersByUrl[t.url].orEmpty()
-            val key = t.sourceId ?: t.playlistId?.let { PlaylistSource.builtInGuideKey(it) }
-            users[t.fileId] = live.filter { it.id in owners || key == null || key !in it.guidesOff }.mapTo(HashSet()) { it.id }
+            users[t.fileId] = live.filter { it.id in owners }.mapTo(HashSet()) { it.id }
         }
         // A guide no playlist uses isn't downloaded or read (only when there are playlists to use one).
         if (live.isNotEmpty()) targets.removeAll { users[it.fileId].isNullOrEmpty() }

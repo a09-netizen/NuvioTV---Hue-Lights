@@ -83,8 +83,8 @@ object MemoryPressure {
         }
     }
 
-    private const val CHECK_MS = 15_000L
-    private const val HIGH_SHARE = 0.85
-    private const val COOL_DOWN_MS = 2 * 60_000L
+    private const val CHECK_MS = 10_000L
+    private const val HIGH_SHARE = 0.68
+    private const val COOL_DOWN_MS = 45_000L
     private const val REPORT_EVERY_MS = 60 * 60_000L
 }

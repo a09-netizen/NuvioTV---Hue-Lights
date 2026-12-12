@@ -198,13 +198,6 @@ internal fun settingsSearchCatalogue(
         row(R.string.appearance_font, R.string.appearance_font_subtitle)
         row(R.string.appearance_language, R.string.appearance_language_subtitle)
     }
-    group(SettingsCategory.VPN) {
-        row(VpnR.string.vpn_wireguard_title, VpnR.string.vpn_wireguard_detail)
-        row(VpnR.string.vpn_openvpn_title, VpnR.string.vpn_openvpn_detail)
-        row(VpnR.string.vpn_scope_title)
-        row(VpnR.string.vpn_apply_title)
-        row(VpnR.string.vpn_allow_lan, VpnR.string.vpn_allow_lan_detail)
-    }
     group(SettingsCategory.SPORTS) {
         row("Channel Checks", "Checks channel availability, resolution and FPS.")
         row("Teams and Leagues I Follow")

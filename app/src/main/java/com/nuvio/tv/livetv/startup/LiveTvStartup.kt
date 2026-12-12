@@ -46,17 +46,10 @@ object LiveTvPreload {
                 context.applicationContext, prefs.recordingWatched, prefs::editRecordingWatched
             )
         }
-        // Home (the first screen) is drawn first; the saved channel list and guide load a little
-        // after it, not during its loading: on a slow box that read took the processor and memory
-        // Home needed, and Home stuttered. Opening Live TV, Sports or a Home Live TV row loads them
-        // straight away (those screens ask for them themselves), so nothing waits on this. When
-        // the app opens on another page, Home is never drawn and this gives up after 30 s.
-        AppSettled.awaitDrawn(maxWaitMs = 30_000)
-        kotlinx.coroutines.delay(10_000)
-        val settings = prefs.settings.first()
-        val playlists = prefs.playlists.first()
-        if (!settings.showInSidebar || playlists.none { it.liveEnabled }) return
-        entry.liveTvRepository().ensureLoaded(updateCheckDelayMs = 20_000)
+        // Low-RAM optimization: do NOT eagerly preload entire IPTV channel lists & EPG databases
+        // into RAM while the user is browsing Home or watching VOD. Live TV loads on-demand when
+        // the user opens Live TV.
+        return
     }
 }
 
