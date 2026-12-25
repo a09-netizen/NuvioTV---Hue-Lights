@@ -5,8 +5,10 @@ import com.nuvio.tv.domain.model.catalogRowLegacyKey
 import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.CatalogRow
+import com.nuvio.tv.domain.model.HomeLayout
 import com.nuvio.tv.domain.model.MetaPreview
 import com.nuvio.tv.domain.model.stableKey
+import com.nuvio.tv.domain.model.isHomeRequestEligible
 import kotlinx.coroutines.Job
 
 internal fun HomeViewModel.catalogKey(addonId: String, type: String, catalogId: String): String {
@@ -100,6 +102,10 @@ private fun HomeViewModel.reindexCatalogRow(
 
 internal fun HomeViewModel.hasAnyCatalogRows(): Boolean = synchronized(catalogStateLock) {
     catalogsMap.isNotEmpty()
+}
+
+internal fun HomeViewModel.hasRenderableCatalogRows(): Boolean = synchronized(catalogStateLock) {
+    catalogsMap.values.any { it.items.isNotEmpty() }
 }
 
 internal fun HomeViewModel.isCatalogOrderEmpty(): Boolean = synchronized(catalogStateLock) {
@@ -224,8 +230,7 @@ internal fun HomeViewModel.removeTruncatedRowCacheEntry(key: String) {
 
 internal fun HomeViewModel.rebuildCatalogOrder(addons: List<Addon>) {
     val defaultOrder = buildDefaultCatalogOrder(addons)
-    // Live TV fork: Live TV and Sports rows move between addons like collections.
-    val collectionKeys = collectionsCache.map { "collection_${it.id}" } + liveRowsCache.map { it.first }
+    val collectionKeys = collectionsCache.map { "collection_${it.id}" }
     val allAvailable = (defaultOrder + collectionKeys).toSet()
 
     if (followAddonsOrderEnabled) {
@@ -342,15 +347,23 @@ internal fun HomeViewModel.isCatalogDisabled(
     type: String,
     catalogId: String,
     catalogName: String
-): Boolean {
-    if (disableCatalogKey(addonBaseUrl, type, catalogId, catalogName) in disabledHomeCatalogKeys) {
-        return true
-    }
-    // Backward compatibility with previously stored keys.
-    return catalogKey(addonId, type, catalogId) in disabledHomeCatalogKeys
-}
+): Boolean = isHomeCatalogDisabled(
+    disabledHomeCatalogKeys = disabledHomeCatalogKeys,
+    addonBaseUrl = addonBaseUrl,
+    addonId = addonId,
+    type = type,
+    catalogId = catalogId,
+    catalogName = catalogName
+)
 
 internal fun HomeViewModel.disableCatalogKey(
+    addonBaseUrl: String,
+    type: String,
+    catalogId: String,
+    catalogName: String
+): String = disableHomeCatalogKey(addonBaseUrl, type, catalogId, catalogName)
+
+internal fun disableHomeCatalogKey(
     addonBaseUrl: String,
     type: String,
     catalogId: String,
@@ -359,18 +372,102 @@ internal fun HomeViewModel.disableCatalogKey(
     return "${addonBaseUrl}_${catalogTypeKey(type)}_${catalogId}_${catalogName}"
 }
 
+internal fun isHomeCatalogDisabled(
+    disabledHomeCatalogKeys: Set<String>,
+    addonBaseUrl: String,
+    addonId: String,
+    type: String,
+    catalogId: String,
+    catalogName: String
+): Boolean {
+    if (disableHomeCatalogKey(addonBaseUrl, type, catalogId, catalogName) in disabledHomeCatalogKeys) {
+        return true
+    }
+    // Backward compatibility with previously stored keys.
+    return catalogRowLegacyKey(addonId, type, catalogId) in disabledHomeCatalogKeys
+}
+
+internal fun collectHomeCatalogsToLoad(
+    addons: List<Addon>,
+    disabledHomeCatalogKeys: Set<String>,
+    heroCatalogKeys: Set<String>
+): Pair<List<Pair<Addon, CatalogDescriptor>>, List<Pair<Addon, CatalogDescriptor>>> {
+    val catalogsToLoad = addons.flatMap { addon ->
+        addon.catalogs
+            .filterNot { catalog ->
+                !catalog.shouldShowOnHome() || isHomeCatalogDisabled(
+                    disabledHomeCatalogKeys = disabledHomeCatalogKeys,
+                    addonBaseUrl = addon.baseUrl,
+                    addonId = addon.id,
+                    type = catalog.apiType,
+                    catalogId = catalog.id,
+                    catalogName = catalog.name
+                )
+            }
+            .map { catalog -> addon to catalog }
+    }
+
+    val alreadyLoadingKeys = catalogsToLoad.map { (addon, catalog) ->
+        catalogRowLegacyKey(addonId = addon.id, type = catalog.apiType, catalogId = catalog.id)
+    }.toSet()
+
+    val heroOnlyCatalogs = if (heroCatalogKeys.isNotEmpty()) {
+        addons.flatMap { addon ->
+            addon.catalogs
+                .filter { catalog ->
+                    val key = catalogRowLegacyKey(addonId = addon.id, type = catalog.apiType, catalogId = catalog.id)
+                    key in heroCatalogKeys &&
+                        key !in alreadyLoadingKeys &&
+                        catalog.isHomeRequestEligible()
+                }
+                .map { catalog -> addon to catalog }
+        }
+    } else {
+        emptyList()
+    }
+
+    return catalogsToLoad to heroOnlyCatalogs
+}
+
+internal fun splitEagerHomeCatalogs(
+    catalogsToLoad: List<Pair<Addon, CatalogDescriptor>>,
+    heroCatalogKeys: Set<String>,
+    homeLayout: HomeLayout,
+    eagerCount: Int = HOME_EAGER_CATALOG_COUNT,
+    gridEagerLimit: Int? = null
+): Pair<List<Pair<Addon, CatalogDescriptor>>, List<Pair<Addon, CatalogDescriptor>>> {
+    return if (homeLayout == HomeLayout.GRID) {
+        if (gridEagerLimit != null) {
+            catalogsToLoad.take(gridEagerLimit) to catalogsToLoad.drop(gridEagerLimit)
+        } else {
+            catalogsToLoad to emptyList()
+        }
+    } else {
+        catalogsToLoad.withIndex()
+            .partition { (index, entry) ->
+                val (addon, catalog) = entry
+                index < eagerCount ||
+                    catalogRowLegacyKey(addonId = addon.id, type = catalog.apiType, catalogId = catalog.id) in heroCatalogKeys
+            }
+            .let { (eager, lazy) -> eager.map { it.value } to lazy.map { it.value } }
+    }
+}
+
 internal fun CatalogDescriptor.shouldShowOnHome(): Boolean {
     if (isSearchOnlyCatalog()) return false
-    return !hasExplicitShowInHome || showInHome
+    if (hasExplicitShowInHome) return showInHome
+    return isHomeRequestEligible()
 }
 
 internal fun MetaPreview.hasHeroArtwork(): Boolean {
     return !background.isNullOrBlank()
 }
 
+private val CATALOG_YEAR_REGEX = Regex("\\b(19|20)\\d{2}\\b")
+
 internal fun HomeViewModel.extractYear(releaseInfo: String?): String? {
     if (releaseInfo.isNullOrBlank()) return null
-    return Regex("\\b(19|20)\\d{2}\\b").find(releaseInfo)?.value
+    return CATALOG_YEAR_REGEX.find(releaseInfo)?.value
 }
 
 private fun buildAddonKeyOwnerMap(addons: List<Addon>): Map<String, String> {
@@ -395,7 +492,7 @@ private fun normalizeCollectionBoundaries(
         var i = 0
         while (i < result.size) {
             val key = result[i]
-            if (!key.isMovableHomeKey()) {
+            if (!key.startsWith("collection_")) {
                 i++
                 continue
             }
@@ -406,7 +503,7 @@ private fun normalizeCollectionBoundaries(
                 result.removeAt(i)
                 var insertPos = i
                 while (insertPos < result.size &&
-                    !result[insertPos].isMovableHomeKey() &&
+                    !result[insertPos].startsWith("collection_") &&
                     addonKeyToOwner[result[insertPos]] == prevOwner
                 ) {
                     insertPos++
@@ -424,18 +521,14 @@ private fun normalizeCollectionBoundaries(
 
 private fun findOwnerBefore(order: List<String>, index: Int, owners: Map<String, String>): String? {
     for (j in index - 1 downTo 0) {
-        if (!order[j].isMovableHomeKey()) return owners[order[j]]
+        if (!order[j].startsWith("collection_")) return owners[order[j]]
     }
     return null
 }
 
 private fun findOwnerAfter(order: List<String>, index: Int, owners: Map<String, String>): String? {
     for (j in index + 1 until order.size) {
-        if (!order[j].isMovableHomeKey()) return owners[order[j]]
+        if (!order[j].startsWith("collection_")) return owners[order[j]]
     }
     return null
 }
-
-/** Live TV fork: collections, Live TV rows and Sports rows sit between addons' catalogs. */
-private fun String.isMovableHomeKey(): Boolean =
-    startsWith("collection_") || com.nuvio.tv.livetv.home.isLiveHomeRowKey(this)

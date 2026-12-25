@@ -56,8 +56,6 @@ import com.nuvio.tv.domain.repository.MetaRepository
 import com.nuvio.tv.domain.repository.StreamRepository
 import com.nuvio.tv.domain.repository.WatchProgressRepository
 import androidx.media3.session.MediaSession
-import com.nuvio.tv.core.player.MovieStartupStep
-import com.nuvio.tv.core.player.MovieStartupTrace
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Job
@@ -69,9 +67,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import com.nuvio.tv.core.util.withAppLocale
-import com.nuvio.tv.data.watchstats.WatchActivity
-import com.nuvio.tv.data.watchstats.WatchStatsRepository
-import com.nuvio.tv.data.watchstats.WatchStatsSession
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -117,7 +112,6 @@ class PlayerRuntimeController(
     internal val serverStreams: ServerStreams,
     internal val usenetSourceSettings: com.nuvio.tv.core.usenet.UsenetSourceSettings,
     internal val party: com.nuvio.tv.core.party.PartyRepository,
-    internal val watchStatsRepository: WatchStatsRepository,
     internal val profileId: Int,
     internal val savedStateHandle: SavedStateHandle,
     internal val scope: CoroutineScope
@@ -125,10 +119,6 @@ class PlayerRuntimeController(
 
     /** Resolved once so every `context.getString(...)` here follows the app language. */
     internal val context: Context = context.withAppLocale()
-    internal val watchStatsSession = WatchStatsSession(watchStatsRepository, scope)
-    internal var watchStatsActivity: WatchActivity? = null
-    // MPV keeps reporting the previous file while a replacement is being resolved.
-    internal var watchStatsMpvMediaRequested = false
 
     companion object {
         private val CONVERTIBLE_DV_PROFILES = setOf("5", "7")
@@ -138,7 +128,8 @@ class PlayerRuntimeController(
         internal const val TRACK_FRAME_RATE_GRACE_MS = 1500L
         internal const val FIRST_FRAME_TIMEOUT_MS = 12_000L
         // Stall watchdog: re-seeks past the buffered edge if bufferedPosition stops
-        // advancing during STATE_BUFFERING. Fires before OkHttp's readTimeout.
+        // advancing during STATE_BUFFERING, or rebuilds the player if the buffer is
+        // already full. Fires before OkHttp's readTimeout.
         internal const val STALL_WATCHDOG_THRESHOLD_MS = 15_000L
         internal const val STALL_WATCHDOG_POLL_INTERVAL_MS = 1_000L
         internal const val MAX_TIMEOUT_RECOVERY_ATTEMPTS = 2
@@ -244,6 +235,7 @@ class PlayerRuntimeController(
     internal var currentVideoWidth: Int? = null
     internal var currentVideoHeight: Int? = null
     internal var currentVideoBitrate: Int? = null
+    @Volatile
     internal var currentStreamUrl: String
     internal var reportedServerUrl: String? = null
     internal var serverAudioChosenByUser = false
@@ -301,8 +293,6 @@ class PlayerRuntimeController(
     fun getCurrentHeaders(): Map<String, String> = currentHeaders
 
     fun stopAndRelease() {
-        movieStartupAttempt?.mark(MovieStartupStep.STOP)
-        releaseProcessWideReferences()
         leavePartyPlayback()
         // Cache counters only reach the card on a natural finish, so capture them when the user exits too.
         val diagnostics = lastPlaybackDiagnosticsForReport
@@ -325,18 +315,21 @@ class PlayerRuntimeController(
             }
         }
         mediaSourceFactory.logVodCacheStats()
+        releaseProcessWideReferences()
         mediaSourceFactory.evictCachedSession()
         releasePlayer()
-        resetWatchStatsPlayback()
         playerSession.close()
     }
 
+    // These are process wide, so without this the exited player stays reachable until the next one
+    // replaces them; the identity checks keep a player that has already started from losing its own.
     private fun releaseProcessWideReferences() {
-        vpnSettingsSubscription?.close()
-        vpnSettingsSubscription = null
-        // Another player may already have registered its own playhead.
         if (PlayerMediaSourceFactory.vodCachePlayheadBytesProvider === vodCachePlayheadBytesProvider) {
             PlayerMediaSourceFactory.vodCachePlayheadBytesProvider = null
+        }
+        val ownAllocator = _loadControl?.allocator
+        if (ownAllocator != null && NuvioExoPlayerPerformanceHelper.liveAllocator === ownAllocator) {
+            NuvioExoPlayerPerformanceHelper.liveAllocator = null
         }
     }
 
@@ -452,6 +445,7 @@ class PlayerRuntimeController(
         _playbackTimeline.value = PlaybackTimelineState()
     }
 
+    @Volatile
     internal var _exoPlayer: ExoPlayer? = null
     val exoPlayer: ExoPlayer?
         get() = _exoPlayer
@@ -464,6 +458,8 @@ class PlayerRuntimeController(
     internal var vodTelemetryJob: Job? = null
     internal var firstFrameWatchdogJob: Job? = null
     internal var stallWatchdogJob: Job? = null
+    internal var stallRebuildStreamUrl: String? = null
+    internal var stallRebuildPositionMs: Long = 0L
     internal var seekSourceLogJob: Job? = null
     internal var hideControlsJob: Job? = null
     internal var hideSeekOverlayJob: Job? = null
@@ -480,13 +476,29 @@ class PlayerRuntimeController(
     internal var hideSubtitleDelayOverlayJob: Job? = null
     internal var subtitleAutoSyncLoadJob: Job? = null
     internal var automaticSubtitleSyncJob: Job? = null // AutoSync hook
+    internal var autoSyncRunIdCounter: Long = 0L // AutoSync hook
+    @Volatile
+    internal var autoSyncPlaybackGeneration: Long = 0L // AutoSync hook
+    @Volatile
+    internal var autoSyncUserIntentGeneration: Long = 0L // AutoSync hook
+    internal var activeMpvAutoSyncTrackId: Int? = null // AutoSync hook
+    internal var activeLibassAutoSyncTrackId: String? = null // AutoSync hook
     /** mpv: the add-on subtitle download and sub-add in flight, which AutoSync lets land first. */
     internal var mpvAddonSubtitleSelectionJob: Job? = null // AutoSync hook
     /** ExoPlayer sidecar path: external addon cues without setMediaSource (preserves buffer). */
     internal var sidecarSubtitleJob: Job? = null
+    @Volatile
+    internal var libassAddonSubtitleJob: Job? = null
+    /** ExoPlayer libass external-track path: active add-on ASS/SSA URL loaded via AssHandler.setExternalTrack. */
+    @Volatile
+    internal var activeLibassExternalSubtitleKey: String? = null
     internal var sidecarGenerationCounter: Long = 0L // AutoSync hook
     internal var activeSidecarGeneration: Long = 0L // AutoSync hook
+    @Volatile
     internal var activeSidecarSubtitleKey: String? = null
+    /** Original un-retimed cues for the active sidecar URL so repeated upgrades never double-retime. */
+    internal var sidecarOriginalTimedCues: List<androidx.media3.extractor.text.CuesWithTiming> = emptyList() // AutoSync hook
+    internal var sidecarOriginalSubtitleKey: String? = null // AutoSync hook
     internal var sidecarTimedCues: List<androidx.media3.extractor.text.CuesWithTiming> = emptyList()
         set(value) {
             field = value
@@ -523,8 +535,7 @@ class PlayerRuntimeController(
         LastPlaybackDiagnostics.EMPTY
     internal var lastPlaybackIssueError: PlaybackIssueErrorInput? = null
     internal val playbackIssueReportRequestVersion = AtomicLong(0L)
-    internal val playbackAnalyticsDiagnostics =
-        PlayerPlaybackAnalyticsDiagnostics(memorySnapshotProvider = this::captureOnDemandPlaybackMemorySnapshot)
+    internal val playbackAnalyticsDiagnostics = PlayerPlaybackAnalyticsDiagnostics()
     internal val loadingDiagnosticEvents: ArrayDeque<PlayerLoadingDiagnosticEvent> = ArrayDeque()
     internal val loadingDiagnosticRawEventLines: ArrayDeque<String> = ArrayDeque()
     internal val pendingPlaybackRawEventLines: ArrayDeque<String> = ArrayDeque()
@@ -622,6 +633,7 @@ class PlayerRuntimeController(
     internal var startupEngineFailoverTriggered: Boolean = false
     internal var runtimeInternalPlayerEngineOverride: InternalPlayerEngine? = null
     internal var resolvedAutoPlayerEngine: InternalPlayerEngine? = null
+    @Volatile
     internal var currentInternalPlayerEngine: InternalPlayerEngine = InternalPlayerEngine.EXOPLAYER
     internal var streamAutoPlayModeSetting: StreamAutoPlayMode = StreamAutoPlayMode.MANUAL
     internal var streamAutoPlayFallbackActive: Boolean = false
@@ -674,19 +686,9 @@ class PlayerRuntimeController(
     internal val nightModeAudioProcessor = NightModeAudioProcessor()
     internal var loudnessEnhancer: LoudnessEnhancer? = null
     internal var trackSelector: DefaultTrackSelector? = null
-    @Volatile internal var movieStartupAttempt: MovieStartupTrace.Attempt? = null
     internal var currentMediaSession: MediaSession? = null
     internal var mpvMediaSessionPlayer: MpvMediaSessionPlayer? = null
     internal var ffmpegAudioRenderer: FfmpegAudioRenderer? = null
-    private var vpnSettingsSubscription: AutoCloseable? = com.nuvio.vpn.android.VpnPlaybackProtection.observeSettings {
-        if (currentStreamUrl.isNotBlank()) {
-            val wasPaused = !_uiState.value.isPlaying
-            _exoPlayer?.stop()
-            releaseMpvPlayer()
-            initializePlayer(currentStreamUrl, currentHeaders, overrideInternalPlayerEngine = currentInternalPlayerEngine, startPaused = wasPaused)
-        }
-    }
-    internal var nativeVpnProxy: com.nuvio.vpn.android.VpnPlaybackProtection.NativeProxy? = null
     internal var mpvView: NuvioMpvSurfaceView? = null
     internal val subtitleCueTracker = SubtitleCueTracker()
     internal val styledSubtitles = StyledSubtitlePresenter()
@@ -712,11 +714,13 @@ class PlayerRuntimeController(
     internal var mpvErrorRecoveryArmed: Boolean = false
     internal var mpvFallbackUserAgentRetried: Boolean = false
     internal var mpvLastRequestedStartPositionMs: Long = 0L
+    internal var mpvLastRequestedStartPercent: Float? = null
     internal var mpvStableProgressResetJob: Job? = null
     @Volatile internal var mpvLastErrorLogLine: String? = null
     internal val mpvErrorHandlingInProgress = AtomicBoolean(false)
     internal var delayMpvResumeSeekUntilVideoTrack: Boolean = false
     internal var mpvDelayStartAfterAfrSwitch: Boolean = false
+    internal var fieldRateSwitchJob: Job? = null
     internal var pauseOverlayJob: Job? = null
     internal val pauseOverlayDelayMs = 5000L
     internal val seekProgressSyncDebounceMs = 700L
@@ -736,6 +740,9 @@ class PlayerRuntimeController(
             }
         }
     internal var pendingResumeProgress: WatchProgress? = null
+    internal var heldPercentResumeFrameRelease: (() -> Unit)? = null
+    internal val autoSyncOverrides = mutableMapOf<String, AutoSyncOverride>()
+    internal var subtitleBeforeToggleOff: SubtitleBeforeToggleOff? = null
     internal var hasRetriedCurrentStreamAfter416: Boolean = false
     internal var isReleasingPlayer: Boolean = false
     internal var cachedDecoderPriority: Int = 1
@@ -743,8 +750,6 @@ class PlayerRuntimeController(
     internal var pendingAudioPcmFallbackRebuild: Boolean = false
     internal var hasTriedDv7HevcFallback: Boolean = false
     internal var forceDv7ToHevc: Boolean = false
-    /** The stream link last rebuilt on a software video decoder (see trySoftwareVideoDecoderFallback). */
-    internal var forceSoftwareVideoForStreamUrl: String? = null
     internal var startupRetryCount: Int = 0
     internal var parsingErrorProbeAttempted: Boolean = false
     /** A Blu-ray found behind the current stream after it failed to parse. */
@@ -930,13 +935,11 @@ class PlayerRuntimeController(
     }
 
     fun onCleared() {
-        releaseProcessWideReferences()
         playerSession.close()
         stopServerPlayback()
         cancelStreamFallback()
         com.nuvio.tv.core.usenet.UsenetSidecar.peek()?.release(currentStreamUrl)
         releasePlayer()
-        resetWatchStatsPlayback()
         stopTorrentStream()
         torrentService.shutdown()
         startupLoadingReportJob?.cancel()

@@ -855,7 +855,7 @@ private fun DebridSortModeDialog(
 }
 
 @Composable
-internal fun DebridSizeRangeDialog(
+private fun DebridSizeRangeDialog(
     selectedValue: Pair<Int, Int>,
     onSelected: (Pair<Int, Int>) -> Unit,
     onDismiss: () -> Unit
@@ -884,7 +884,7 @@ internal fun DebridSizeRangeDialog(
 }
 
 @Composable
-internal fun <T> DebridMultiChoiceDialog(
+private fun <T> DebridMultiChoiceDialog(
     title: String,
     selectedValues: List<T>,
     values: List<T>,
@@ -904,7 +904,7 @@ internal fun <T> DebridMultiChoiceDialog(
 }
 
 @Composable
-internal fun DebridTextListDialog(
+private fun DebridTextListDialog(
     title: String,
     selectedValues: List<String>,
     onSelected: (List<String>) -> Unit,
@@ -1149,7 +1149,7 @@ private fun LazyListScope.debridRuleRows(
     )
 }
 
-internal fun selectionCountLabel(values: List<*>, context: Context): String {
+private fun selectionCountLabel(values: List<*>, context: Context): String {
     return if (values.isEmpty()) {
         context.getString(R.string.debrid_selection_count_any)
     } else {
@@ -1165,7 +1165,7 @@ private fun sizeRangeLabel(preferences: DebridStreamPreferences, context: Contex
     return sizeRangeLabel(preferences.sizeMinGb, preferences.sizeMaxGb, context)
 }
 
-internal fun sizeRangeLabel(minGb: Int, maxGb: Int, context: Context): String {
+private fun sizeRangeLabel(minGb: Int, maxGb: Int, context: Context): String {
     return when {
         minGb <= 0 && maxGb <= 0 -> context.getString(R.string.debrid_size_range_any)
         minGb <= 0 -> context.getString(R.string.debrid_size_range_up_to, maxGb)
@@ -1275,7 +1275,6 @@ private fun DebridDeviceAuthDialog(
         statusMessage = if (session == null) {
             startResult.exceptionOrNull()?.message?.takeIf { it.contains("PREMIUMIZE_CLIENT_ID") }
                 ?.let { missingConfigurationMessage }
-                ?: startResult.exceptionOrNull()?.message?.takeIf { it.startsWith("Premiumize said:") } // Live TV fork
                 ?: failedMessage
         } else {
             waitingMessage
@@ -1624,7 +1623,7 @@ private fun providerCredentialStatus(
         DebridProviderAuthMethod.ApiKey -> maskDebridApiKey(credential, notSetLabel)
     }
 
-internal enum class DebridStreamPicker {
+private enum class DebridStreamPicker {
     MAX_RESULTS,
     MAX_PER_RESOLUTION,
     MAX_PER_QUALITY,

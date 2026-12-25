@@ -27,7 +27,9 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -195,6 +197,7 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
     }
 
     viewModelScope.launch {
+        var emittedInitialLayoutPrefs = false
         combine(
             baseLayoutUiPrefsFlow,
             modernLayoutPrefsFlow,
@@ -210,7 +213,14 @@ internal fun HomeViewModel.observeLayoutPreferencesPipeline() {
             )
         }
             .distinctUntilChanged()
-            .debounce(300)
+            .debounce {
+                if (!emittedInitialLayoutPrefs) {
+                    emittedInitialLayoutPrefs = true
+                    0L
+                } else {
+                    300L
+                }
+            }
             .collectLatest { prefs ->
                 val effectivePosterLabelsEnabled = if (prefs.layout == HomeLayout.MODERN) {
                     prefs.modernPosterLabelsEnabled
@@ -297,103 +307,133 @@ private data class ContinueWatchingPosterOverlay(
     val upcomingItems: List<ContinueWatchingItem>,
 )
 
-@OptIn(FlowPreview::class)
+@OptIn(FlowPreview::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 internal fun HomeViewModel.observeModernHomePresentationPipeline() {
     viewModelScope.launch {
-        // Poster URLs are resolved only when the list or the pattern changes.
-        // uiState also emits on focus and catalog updates; resolving there
-        // reran placeholder replacement for every row on each scroll step.
-        val posterOverlay = uiState
-            .map { state ->
-                ContinueWatchingPosterInput(
-                    enabled = state.continueWatchingEnabled,
-                    pattern = state.customPosterUrlPattern,
-                    screens = state.customPosterEnabledScreens,
-                    continueWatchingItems = state.continueWatchingItems,
-                    upcomingItems = state.upcomingItems,
-                )
-            }
+        uiState
+            .map { it.homeLayout == HomeLayout.MODERN }
             .distinctUntilChanged()
-            .map { input ->
-                if (!input.enabled) {
-                    ContinueWatchingPosterOverlay(emptyList(), emptyList())
+            .flatMapLatest { isModern ->
+                if (!isModern) {
+                    hasPublishedInitialModernPresentation = false
+                    if (_modernHomePresentation.value.rows.list.isNotEmpty()) {
+                        _modernHomePresentation.value = ModernHomePresentationState()
+                    }
+                    emptyFlow()
                 } else {
-                    val pattern = patternForScreen(
-                        input.pattern,
-                        CustomPosterScreen.CONTINUE_WATCHING,
-                        input.screens,
-                    )
-                    ContinueWatchingPosterOverlay(
-                        continueWatchingItems = input.continueWatchingItems.withCustomPosterUrls(pattern),
-                        upcomingItems = input.upcomingItems.withCustomPosterUrls(pattern),
-                    )
+                    // Poster URLs are resolved only when the list or the pattern changes.
+                    // uiState also emits on focus and catalog updates; resolving there
+                    // reran placeholder replacement for every row on each scroll step.
+                    val posterOverlay = uiState
+                        .map { state ->
+                            ContinueWatchingPosterInput(
+                                enabled = state.continueWatchingEnabled,
+                                pattern = state.customPosterUrlPattern,
+                                screens = state.customPosterEnabledScreens,
+                                continueWatchingItems = state.continueWatchingItems,
+                                upcomingItems = state.upcomingItems,
+                            )
+                        }
+                        .distinctUntilChanged()
+                        .map { input ->
+                            if (!input.enabled) {
+                                ContinueWatchingPosterOverlay(emptyList(), emptyList())
+                            } else {
+                                val pattern = patternForScreen(
+                                    input.pattern,
+                                    CustomPosterScreen.CONTINUE_WATCHING,
+                                    input.screens,
+                                )
+                                ContinueWatchingPosterOverlay(
+                                    continueWatchingItems = input.continueWatchingItems.withCustomPosterUrls(pattern),
+                                    upcomingItems = input.upcomingItems.withCustomPosterUrls(pattern),
+                                )
+                            }
+                        }
+                        .distinctUntilChanged()
+
+                    combine(uiState, _currentLocaleTag, posterOverlay) { state, localeTag, overlay ->
+                        ModernHomePresentationInput(
+                            homeRows = state.homeRows,
+                            catalogRows = state.catalogRows,
+                            continueWatchingItems = overlay.continueWatchingItems,
+                            upcomingItems = overlay.upcomingItems,
+                            useLandscapePosters = state.modernLandscapePostersEnabled,
+                            showCatalogTypeSuffix = state.catalogTypeSuffixEnabled,
+                            showFullReleaseDate = state.showFullReleaseDate,
+                            showImdbRatings = state.homeImdbRatingsVisibility.showRatings,
+                            detailImdbRatingsVisibility = state.detailImdbRatingsVisibility,
+                            localeTag = localeTag
+                        )
+                    }
+                        // Compare by row structure only (keys + item counts), not by
+                        // item content.  TMDB/meta enrichment changes item fields but
+                        // not the row structure — the hero section reads enriched data
+                        // via lastEnrichedPreview instead.
+                        .distinctUntilChanged { old, new ->
+                            old.homeRows === new.homeRows
+                                && old.continueWatchingItems == new.continueWatchingItems
+                                && old.upcomingItems == new.upcomingItems
+                                && old.useLandscapePosters == new.useLandscapePosters
+                                && old.showCatalogTypeSuffix == new.showCatalogTypeSuffix
+                                && old.showFullReleaseDate == new.showFullReleaseDate
+                                && old.showImdbRatings == new.showImdbRatings
+                                && old.localeTag == new.localeTag
+                                && old.catalogRows.size == new.catalogRows.size
+                        }
+                        .debounce { input ->
+                            // Publish the first presentation with real catalog rows immediately once
+                            // eager loading completes so cold start does not sit behind another delay.
+                            val hasRealCatalogRows = input.catalogRows.any { it.items.isNotEmpty() }
+                            if (!hasPublishedInitialModernPresentation && hasRealCatalogRows) {
+                                0L
+                            } else if (catalogsLoadInProgress) {
+                                // Use a longer debounce while catalogs are still loading to
+                                // avoid repeated expensive presentation builds during the
+                                // initial burst of catalog arrivals.
+                                300L
+                            } else {
+                                80L
+                            }
+                        }
                 }
             }
-            .distinctUntilChanged()
-
-        combine(uiState, _currentLocaleTag, posterOverlay) { state, localeTag, overlay ->
-                ModernHomePresentationInput(
-                    homeRows = state.homeRows,
-                    catalogRows = state.catalogRows,
-                    continueWatchingItems = overlay.continueWatchingItems,
-                    upcomingItems = overlay.upcomingItems,
-                    useLandscapePosters = state.modernLandscapePostersEnabled,
-                    showCatalogTypeSuffix = state.catalogTypeSuffixEnabled,
-                    showFullReleaseDate = state.showFullReleaseDate,
-                    showImdbRatings = state.homeImdbRatingsVisibility.showRatings,
-                    detailImdbRatingsVisibility = state.detailImdbRatingsVisibility,
-                    localeTag = localeTag
-                )
-            }
-            // Compare by row structure only (keys + item counts), not by
-            // item content.  TMDB/meta enrichment changes item fields but
-            // not the row structure — the hero section reads enriched data
-            // via lastEnrichedPreview instead.
-            .distinctUntilChanged { old, new ->
-                old.homeRows === new.homeRows
-                    && old.continueWatchingItems == new.continueWatchingItems
-                    && old.upcomingItems == new.upcomingItems
-                    && old.useLandscapePosters == new.useLandscapePosters
-                    && old.showCatalogTypeSuffix == new.showCatalogTypeSuffix
-                    && old.showFullReleaseDate == new.showFullReleaseDate
-                    && old.showImdbRatings == new.showImdbRatings
-                    && old.localeTag == new.localeTag
-                    && old.catalogRows.size == new.catalogRows.size
-            }
-            .debounce {
-                // Use a longer debounce while catalogs are still loading to
-                // avoid repeated expensive presentation builds during the
-                // initial burst of catalog arrivals.
-                if (catalogsLoadInProgress) 300L else 80L
-            }
             .collectLatest { input ->
-                val shouldWarmStart = _modernHomePresentation.value.rows.list.isEmpty()
+                val shouldWarmStart = _modernHomePresentation.value.rows.list.isEmpty() &&
+                    pendingCatalogLoads > 0
                 val visibleCatalogRowCount = input.catalogRows.count { it.items.isNotEmpty() }
                 val warmStartCatalogRowCount = if (input.continueWatchingItems.isNotEmpty()) 2 else 3
 
                 if (shouldWarmStart && visibleCatalogRowCount > warmStartCatalogRowCount) {
+                    val currentPresentation = _modernHomePresentation.value
                     val warmStartPresentation = withContext(Dispatchers.Default) {
-                        buildModernHomePresentation(
+                        val built = buildModernHomePresentation(
                             input = input,
                             cache = modernCarouselRowBuildCache,
                             context = appContext,
                             maxCatalogRows = warmStartCatalogRowCount
                         )
+                        if (built != currentPresentation) built else null
                     }
-                    if (_modernHomePresentation.value != warmStartPresentation) {
+                    if (warmStartPresentation != null) {
                         _modernHomePresentation.value = warmStartPresentation
                     }
                 }
 
+                val currentPresentation = _modernHomePresentation.value
                 val presentation = withContext(Dispatchers.Default) {
-                    buildModernHomePresentation(
+                    val built = buildModernHomePresentation(
                         input = input,
                         cache = modernCarouselRowBuildCache,
                         context = appContext
                     )
+                    if (built != currentPresentation) built else null
                 }
-                if (_modernHomePresentation.value != presentation) {
+                if (presentation != null) {
                     _modernHomePresentation.value = presentation
+                }
+                if (visibleCatalogRowCount > 0 && _modernHomePresentation.value.rows.list.isNotEmpty()) {
+                    hasPublishedInitialModernPresentation = true
                 }
             }
     }
@@ -437,8 +477,9 @@ internal fun HomeViewModel.requestTrailerPreviewPipeline(
     if (ServerItemRef.isServerId(itemId)) return
 
     // Resolve fallbackYtId from catalog item if not provided
-    val resolvedFallbackYtId = fallbackYtId ?: findCatalogItemById(itemId)?.trailerYtIds?.firstOrNull()
-    val resolvedFallbackUrl = fallbackUrl ?: findCatalogItemById(itemId)?.trailerUrls?.firstOrNull()
+    val catalogItem = if (fallbackYtId == null || fallbackUrl == null) findCatalogItemById(itemId) else null
+    val resolvedFallbackYtId = fallbackYtId ?: catalogItem?.trailerYtIds?.firstOrNull()
+    val resolvedFallbackUrl = fallbackUrl ?: catalogItem?.trailerUrls?.firstOrNull()
 
     // Always bump version — only the latest request (highest version) will proceed after debounce
     activeTrailerPreviewItemId = itemId
@@ -551,51 +592,9 @@ private sealed interface ExternalMetaOutcome {
 private fun HomeViewModel.externalEnrichmentOutstanding(itemId: String): Boolean =
     externalMetaPrefetchEnabled && itemId !in prefetchedExternalMetaIds
 
-/**
- * Live TV fork: holds the hero for an On Demand card until On Demand knows which title it is
- * (usually a second or two), then runs the normal look-up. Nothing is remembered as "no
- * details" meanwhile, so coming back to the card always ends with its full details.
- */
-private fun HomeViewModel.waitForVodMatch(item: MetaPreview) {
-    setEnrichingItemId(item.id)
-    vodMatchWaitJob = viewModelScope.launch {
-        repeat(VOD_MATCH_WAIT_TRIES) {
-            delay(VOD_MATCH_WAIT_STEP_MS)
-            if (com.nuvio.tv.livetv.ondemand.VodHomeIds.tmdbLookupId(item.id) != null) {
-                onItemFocusPipeline(item)
-                return@launch
-            }
-        }
-        // Not matched (only your provider has it): the card's own details, tried again next time.
-        if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
-    }
-}
-
-private const val VOD_MATCH_WAIT_TRIES = 20
-private const val VOD_MATCH_WAIT_STEP_MS = 400L
-
-/**
- * Live TV fork: the id to ask your addons for. On Demand cards carry their own ids, which no addon
- * knows: their matched title's id instead, or null (no request) when the card has no match.
- */
-private fun addonLookupId(id: String): String? =
-    if (com.nuvio.tv.livetv.ondemand.VodHomeIds.uidOf(id) != null) com.nuvio.tv.livetv.ondemand.VodHomeIds.addonId(id)
-    // Downloaded cards: their title's id (not a TMDB-only one); Recordings cards: nothing to look up.
-    else if (com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(id))
-        com.nuvio.tv.livetv.home.SavedHomeIds.lookupId(id)?.takeIf { !it.startsWith("tmdb:") }
-    else id
-
-/** Live TV fork: an On Demand card on Home (its rows aren't in the catalog index). */
-internal fun HomeViewModel.findVodCard(itemId: String): MetaPreview? {
-    if (com.nuvio.tv.livetv.ondemand.VodHomeIds.uidOf(itemId) == null && !com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(itemId)) return null
-    return vodRowsCache.values.firstNotNullOfOrNull { row -> row.items.firstOrNull { it.id == itemId } }
-}
-
 private suspend fun HomeViewModel.fetchExternalMetaOutcome(item: MetaPreview): ExternalMetaOutcome =
     try {
-        val lookupId = addonLookupId(item.id)
-        val result = if (lookupId == null) NetworkResult.Error("No addon match", NetworkResult.META_NOT_FOUND_CODE)
-            else metaRepository.getMetaFromAllAddons(item.apiType, lookupId, item.sourceAddonBaseUrl)
+        val result = metaRepository.getMetaFromAllAddons(item.apiType, item.id, item.sourceAddonBaseUrl)
             .first { it is NetworkResult.Success || it is NetworkResult.Error }
         when {
             result is NetworkResult.Success -> ExternalMetaOutcome.Resolved(result.data)
@@ -619,12 +618,10 @@ private suspend fun HomeViewModel.fetchExternalMetaOutcome(item: MetaPreview): E
 
 private fun HomeViewModel.prefetchDetailMeta(item: MetaPreview) {
     if (!backgroundMetaPrefetchedIds.add(item.id)) return
-    // Live TV fork: On Demand / saved cards ask with their matched title's id (none: no request).
-    val lookupId = addonLookupId(item.id) ?: return
     viewModelScope.launch(Dispatchers.IO) {
         metaRepository.getMetaFromAllAddons(
             type = item.apiType,
-            id = lookupId
+            id = item.id
         ).first { it !is NetworkResult.Loading }
     }
 }
@@ -633,25 +630,6 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
     if (startupGracePeriodActive) {
         deferredEnrichItem = item
         return
-    }
-    vodMatchWaitJob?.cancel()
-    // Live TV fork: a Downloaded or Recordings card with no known title shows what it carries
-    // (no look-ups); a download of a known title gets its details like any other card.
-    if (com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(item.id) &&
-        com.nuvio.tv.livetv.home.SavedHomeIds.lookupId(item.id) == null) {
-        if (item.id !in _enrichedPreviews.value) addEnrichedPreview(item.id, item)
-        if (_enrichingItemId.value == item.id) setEnrichingItemId(null)
-        return
-    }
-    // Live TV fork: an On Demand card. On Demand is asked to match it right away; until it knows
-    // which title the card is, a look-up here would find nothing and be remembered as nothing,
-    // so the hero waits (as it does while a movie's details load) and looks it up once known.
-    if (com.nuvio.tv.livetv.ondemand.VodHomeIds.uidOf(item.id) != null) {
-        com.nuvio.tv.livetv.ondemand.VodHomeIds.focused(item.id)
-        if (com.nuvio.tv.livetv.ondemand.VodHomeIds.tmdbLookupId(item.id) == null) {
-            waitForVodMatch(item)
-            return
-        }
     }
     if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) {
         // Only external enrichment re-opens this gate, so a cached external result still shuts out
@@ -819,9 +797,6 @@ internal fun HomeViewModel.onItemFocusPipeline(item: MetaPreview) {
  */
 internal fun HomeViewModel.preloadAdjacentItemPipeline(item: MetaPreview) {
     if (startupGracePeriodActive) return
-    // Live TV fork: Downloaded and Recordings cards with no known title have nothing to look up.
-    if (com.nuvio.tv.livetv.home.SavedHomeIds.isSaved(item.id) &&
-        com.nuvio.tv.livetv.home.SavedHomeIds.lookupId(item.id) == null) return
     if (item.id in prefetchedTmdbIds || item.id in prefetchedExternalMetaIds) return
     if (pendingTmdbEnrichItemId == item.id || pendingAdjacentPrefetchItemId == item.id) return
 
@@ -959,11 +934,9 @@ private fun HomeViewModel.updateCatalogItemWithTmdb(itemId: String, enrichment: 
     fun mergeItem(currentItem: MetaPreview): MetaPreview {
         var merged = currentItem
         if (currentTmdbSettings.useBasicInfo) {
-            // Live TV fork: a single recording keeps its episode's description.
-            val ownDescription = merged.description?.takeIf { com.nuvio.tv.livetv.home.SavedHomeIds.keepsOwnDescription(itemId) }
             merged = merged.copy(
                 name = if (isModernLayout) enrichment.localizedTitle ?: merged.name else merged.name,
-                description = ownDescription ?: enrichment.description ?: merged.description,
+                description = enrichment.description ?: merged.description,
                 genres = if (enrichment.genres.isNotEmpty()) enrichment.genres else merged.genres
             )
         }
@@ -988,53 +961,68 @@ private fun HomeViewModel.updateCatalogItemWithTmdb(itemId: String, enrichment: 
 
     applyEnrichmentToDisplayedRows(itemId, ::mergeItem)
 
-    // Live TV fork: an On Demand card isn't in the catalog index; its hero gets the merge too.
-    (findCatalogItemById(itemId) ?: findVodCard(itemId)?.let(::mergeItem))?.let { enriched ->
+    findCatalogItemById(itemId)?.let { enriched ->
         _lastEnrichedPreview.value = enriched
         addEnrichedPreview(itemId, enriched)
     }
 }
 
-internal fun HomeViewModel.updateCatalogItemMdbListRatings(
-    itemId: String,
-    ratings: com.nuvio.tv.domain.model.MDBListRatings
+internal fun HomeViewModel.updateCatalogItemsMdbListRatingsBatch(
+    ratingsByItemId: Map<String, com.nuvio.tv.domain.model.MDBListRatings>
 ) {
+    if (ratingsByItemId.isEmpty()) return
     val order = currentMdbListSettings.ratingOrder
-    fun mergeItem(currentItem: MetaPreview): MetaPreview =
+    fun mergeItem(currentItem: MetaPreview, ratings: com.nuvio.tv.domain.model.MDBListRatings): MetaPreview =
         currentItem.copy(
             mdbListRatings = ratings,
             mdbListRatingOrder = order,
             imdbRating = ratings.imdb?.toFloat() ?: currentItem.imdbRating
         )
 
-    updateIndexedCatalogItem(itemId, ::mergeItem)
-    // Apply to _uiState.catalogRows for ALL layouts including MODERN.
-    // applyEnrichmentToDisplayedRows skips MODERN, but MDB ratings must
-    // reach catalogRows so the carousel presentation rebuild picks them up.
+    ratingsByItemId.forEach { (itemId, ratings) ->
+        updateIndexedCatalogItem(itemId) { mergeItem(it, ratings) }
+    }
+
     _uiState.update { state ->
         var changed = false
         val updatedRows = state.catalogRows.map { row ->
-            val idx = row.items.indexOfFirst { it.id == itemId }
-            if (idx < 0) row
-            else {
-                val merged = mergeItem(row.items[idx])
-                if (merged == row.items[idx]) row
-                else {
-                    changed = true
-                    row.copy(items = row.items.toMutableList().apply { set(idx, merged) })
+            var rowChanged = false
+            var mutableItems: MutableList<MetaPreview>? = null
+            for (idx in row.items.indices) {
+                val item = row.items[idx]
+                val ratings = ratingsByItemId[item.id] ?: continue
+                val merged = mergeItem(item, ratings)
+                if (merged != item) {
+                    if (mutableItems == null) {
+                        mutableItems = row.items.toMutableList()
+                    }
+                    mutableItems[idx] = merged
+                    rowChanged = true
                 }
+            }
+            if (rowChanged && mutableItems != null) {
+                changed = true
+                row.copy(items = mutableItems)
+            } else {
+                row
             }
         }
         if (changed) state.copy(catalogRows = updatedRows) else state
     }
 
-    val existing = _enrichedPreviews.value[itemId]
-    if (existing != null) {
-        val enriched = findCatalogItemById(itemId)
-        if (enriched != null && enriched != existing) {
-            _lastEnrichedPreview.value = enriched
-            addEnrichedPreview(itemId, enriched)
+    val existingEnriched = _enrichedPreviews.value
+    val enrichedUpdates = buildMap<String, MetaPreview> {
+        ratingsByItemId.keys.forEach { itemId ->
+            val existing = existingEnriched[itemId] ?: return@forEach
+            val updated = findCatalogItemById(itemId)
+            if (updated != null && updated != existing) {
+                put(itemId, updated)
+            }
         }
+    }
+    if (enrichedUpdates.isNotEmpty()) {
+        _lastEnrichedPreview.value = enrichedUpdates.values.last()
+        _enrichedPreviews.update { current -> current + enrichedUpdates }
     }
 }
 
@@ -1077,9 +1065,7 @@ private fun HomeViewModel.updateCatalogItemWithMeta(itemId: String, meta: Meta) 
     fun mergeItem(currentItem: MetaPreview): MetaPreview = currentItem.copy(
         background = meta.backdropUrl ?: currentItem.backdropUrl,
         logo = meta.logo ?: currentItem.logo,
-        // Live TV fork: a single recording keeps its episode's description.
-        description = currentItem.description?.takeIf { com.nuvio.tv.livetv.home.SavedHomeIds.keepsOwnDescription(itemId) }
-            ?: meta.description ?: currentItem.description,
+        description = meta.description ?: currentItem.description,
         imdbRating = meta.imdbRating ?: currentItem.imdbRating,
         genres = if (meta.genres.isNotEmpty()) meta.genres else currentItem.genres,
         runtime = meta.runtime ?: currentItem.runtime,
@@ -1096,8 +1082,7 @@ private fun HomeViewModel.updateCatalogItemWithMeta(itemId: String, meta: Meta) 
     clearEnrichmentFailure(itemId)
 
     applyEnrichmentToDisplayedRows(itemId, ::mergeItem)
-    // Live TV fork: an On Demand card isn't in the catalog index; its hero gets the merge too.
-    (findCatalogItemById(itemId) ?: findVodCard(itemId)?.let(::mergeItem))?.let { enriched ->
+    findCatalogItemById(itemId)?.let { enriched ->
         _lastEnrichedPreview.value = enriched
         addEnrichedPreview(itemId, enriched)
     }
@@ -1110,7 +1095,7 @@ private fun HomeViewModel.updateCatalogItemWithMeta(itemId: String, meta: Meta) 
         // Bump version so any in-flight pipeline for this item treats itself as stale
         // and won't overwrite the retry result with a negative cache entry.
         trailerPreviewRequestVersion++
-        val currentItem = findCatalogItemById(itemId) ?: findVodCard(itemId) ?: return
+        val currentItem = findCatalogItemById(itemId) ?: return
         requestTrailerPreviewPipeline(currentItem)
     }
 }

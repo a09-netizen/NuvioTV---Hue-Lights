@@ -2,25 +2,24 @@ package com.nuvio.tv.core.usenet
 
 import android.content.Context
 import com.nuvio.tv.BuildConfig
+import com.nuvio.tv.ui.screens.settings.MemoryBudget
 import dagger.hilt.android.qualifiers.ApplicationContext
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.serialization.Serializable
 
 /**
  * How Nuvio names itself to indexers and NZB servers, like the app's other HTTP requests.
  * Built from the installed version, so it follows every update.
  */
-internal val NUVIO_USER_AGENT = "Nuvio/${BuildConfig.VERSION_NAME.ifBlank { "dev" }}"
+internal val NUVIO_USER_AGENT = "NuvioTV/${BuildConfig.VERSION_NAME.ifBlank { "dev" }}"
 
 internal const val USER_AGENT = "User-Agent"
 
 /** An HTTP header value: printable ASCII on one line. */
 internal fun isValidUserAgent(value: String) = value.length <= 256 && value.all { it in ' '..'~' }
 
-@Serializable
 data class UsenetConfiguration(
     val profile: String = "balanced",
     val readAhead: Int = 0,
@@ -45,20 +44,6 @@ data class UsenetConfiguration(
     val searchAgent: String get() = searchUserAgent.trim().ifEmpty { NUVIO_USER_AGENT }
     /** Sent by NZB downloads, unless an addon supplies its own User-Agent. */
     val downloadAgent: String get() = downloadUserAgent.trim().ifEmpty { NUVIO_USER_AGENT }
-
-    /** The same checks apply to a settings edit and a backup before either writes anything. */
-    fun normalizedAndValidated(): UsenetConfiguration {
-        fun customAgent(agent: String) = agent.trim().takeUnless { it == NUVIO_USER_AGENT }.orEmpty()
-        val value = copy(searchUserAgent = customAgent(searchUserAgent), downloadUserAgent = customAgent(downloadUserAgent))
-        require(isValidUserAgent(value.searchUserAgent))
-        require(isValidUserAgent(value.downloadUserAgent))
-        require(value.profile in listOf("low-memory", "balanced", "throughput"))
-        require(value.readAhead in 0..512 && value.maxConnections in 0..4096)
-        require(value.fallbackMaxAttempts in 1..50)
-        require(value.maxMissingArticles in 1..50)
-        require(value.maxConsecutiveMissing in 1..10 && value.maxConsecutiveMissing <= value.maxMissingArticles)
-        return value
-    }
 }
 
 /** Device-local tuning; never contains provider credentials or NZB URLs. */
@@ -69,7 +54,19 @@ class UsenetSettings @Inject constructor(@ApplicationContext private val context
     val settings = state.asStateFlow()
 
     fun update(configuration: UsenetConfiguration) {
-        val value = configuration.normalizedAndValidated()
+        // Saving Nuvio's own User-Agent keeps the automatic one, which follows app updates.
+        fun customAgent(agent: String) = agent.trim().takeUnless { it == NUVIO_USER_AGENT }.orEmpty()
+        val value = configuration.copy(
+            searchUserAgent = customAgent(configuration.searchUserAgent),
+            downloadUserAgent = customAgent(configuration.downloadUserAgent)
+        )
+        require(isValidUserAgent(value.searchUserAgent))
+        require(isValidUserAgent(value.downloadUserAgent))
+        require(value.profile in listOf("low-memory", "balanced", "throughput"))
+        require(value.readAhead in 0..512 && value.maxConnections in 0..4096)
+        require(value.fallbackMaxAttempts in 1..50)
+        require(value.maxMissingArticles in 1..50)
+        require(value.maxConsecutiveMissing in 1..10 && value.maxConsecutiveMissing <= value.maxMissingArticles)
         preferences.edit().putString("profile", value.profile)
             .putInt("readAhead", value.readAhead).putInt("maxConnections", value.maxConnections)
             .putBoolean("prewarmOnLaunch", value.prewarmOnLaunch)
@@ -91,14 +88,28 @@ class UsenetSettings @Inject constructor(@ApplicationContext private val context
     }
 
     companion object {
-        fun read(context: Context): UsenetConfiguration {
+        internal fun defaultProfile(lowRamTier: Boolean): String = if (lowRamTier) "low-memory" else "balanced"
+
+        @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+        private fun deviceIsLowRamTier(): Boolean = MemoryBudget.isLowRamTier
+
+        private const val LOW_RAM_PROFILE_MIGRATED = "lowRamProfileMigrated"
+
+        fun read(context: Context, lowRamTier: Boolean? = null): UsenetConfiguration {
             val prefs = context.getSharedPreferences("usenet_performance", Context.MODE_PRIVATE)
+            val isLowRam = lowRamTier ?: deviceIsLowRamTier()
+            val defaultProfile = defaultProfile(isLowRam)
+            if (isLowRam && !prefs.getBoolean(LOW_RAM_PROFILE_MIGRATED, false)) {
+                val editor = prefs.edit().putBoolean(LOW_RAM_PROFILE_MIGRATED, true)
+                if (prefs.getString("profile", null) == "balanced") editor.putString("profile", "low-memory")
+                editor.apply()
+            }
             val maxMissingArticles = prefs.getInt("maxMissingArticles", 5).coerceIn(1, 50)
             // Keep the old shared override for both until the separate fields have been saved.
             // An explicitly saved blank must stay automatic, without reviving the old override.
             val legacyAgent = prefs.getString("userAgent", null)?.takeIf(::isValidUserAgent).orEmpty()
             return UsenetConfiguration(
-                profile = prefs.getString("profile", "balanced")?.takeIf { it in listOf("low-memory", "balanced", "throughput") } ?: "balanced",
+                profile = prefs.getString("profile", defaultProfile)?.takeIf { it in listOf("low-memory", "balanced", "throughput") } ?: defaultProfile,
                 readAhead = prefs.getInt("readAhead", 0).coerceIn(0, 512),
                 maxConnections = prefs.getInt("maxConnections", 0).coerceIn(0, 4096),
                 prewarmOnLaunch = prefs.getBoolean("prewarmOnLaunch", false),

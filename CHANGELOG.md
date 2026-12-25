@@ -5,6 +5,22 @@ Every release increments `versionCode` and `versionName` in `app/build.gradle.kt
 
 ---
 
+## [v1.4.0] - 2026-12-25 (`versionCode: 1090`)
+
+### Major Stability & Upstream Update: Pure Official `NuvioTV 1.2.0-beta.10` + Ambient Light Sync
+- **Dropped `NuvioPlusIPTV` Stack (Fixes Native Crashes on Chromecast):**
+  - Rebuilt cleanly on pure official **`NuvioMedia/NuvioTV 1.2.0-beta.10`** (`29184842c`, Dec 24), completely removing `NuvioPlusIPTV`'s extra native/IPTV/VPN/DVR/Sports/Calendar modules that caused native crashes (`REASON_CRASH_NATIVE`) and sluggishness on 2 GB Chromecast devices.
+- **Includes Official `NuvioTV 1.2.0-beta.2` → `1.2.0-beta.10` Updates:**
+  - **Nuvio Engine `0.1.9`**, player stall watchdog auto-rebuild, interlaced field-rate & MKV frame-rate matching, opt-in Dolby Vision Level 5 offset zeroing, VC-1/tunneled decoder fallback, and source-switch position retention.
+  - **Subtitle Sync Panel & long-press CC toggle**, audio-based subtitle sync fallback, and fixed external ASS sync / `VIDEO_EFFECT` visibility.
+  - **Major Home & Cold-Start Performance Upgrades:** flattened `LightweightCard`, persistent 2-slot hero A/B backdrops, deferred startup storage setup, lighter thumbnail blur, off-thread animated splash screen, and Chromecast D-pad/IME fixes.
+  - **Library & Integrations:** Library statuses with filters & watch-activity sync, Plex Media Server, Silo API, rebuilt disk-persisted Trakt snapshot sync, Usenet connection tuner & per-indexer overrides, and frosted glass sidepanel toggle.
+- **Preserved Full Ambient Light Sync & Upgraded Diagnostics (`HueAutoInitProvider.kt`):**
+  - Kept all `v1.2.5` Philips Hue (plain HTTP default + pacing), Govee H6061 (single-packet `colorwc` UDP), and Nanoleaf fixes, plus upgraded `http://<tv-ip>:8989/` to report Android 11+ `ApplicationExitInfo` history.
+  - Preserved `applicationId = "com.nuviodebug.com"`, persistent signing key, and GitHub OTA updater (`a09-netizen/NuvioTV---Hue-Lights`) for seamless in-place updates.
+
+---
+
 ## [v1.3.1] - 2026-12-12 (`versionCode: 1087`)
 
 ### Fixed & Optimized (Low-RAM IPTV, No Built-In VPN, No Multi-Guide, In-Place Update Fix)

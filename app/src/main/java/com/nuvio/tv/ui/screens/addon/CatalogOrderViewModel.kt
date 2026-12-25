@@ -39,9 +39,7 @@ class CatalogOrderViewModel @Inject constructor(
     private val collectionsDataStore: CollectionsDataStore,
     private val layoutPreferenceDataStore: LayoutPreferenceDataStore,
     private val homeCatalogSettingsSyncService: HomeCatalogSettingsSyncService,
-    private val serverCatalog: ServerCatalog,
-    // Live TV fork: Live TV and Sports rows sit in this list too.
-    private val homeLiveRows: com.nuvio.tv.livetv.home.HomeLiveRows
+    private val serverCatalog: ServerCatalog
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(CatalogOrderUiState())
@@ -198,7 +196,7 @@ class CatalogOrderViewModel @Inject constructor(
         firstUnpinnedIndex: Int,
         followAddonsOrder: Boolean,
     ): CatalogOrderItem {
-        val isCollection = key.isMovableKey()
+        val isCollection = key.startsWith("collection_")
         val canMoveUp: Boolean
         val canMoveDown: Boolean
         if (isPinnedToTop) {
@@ -252,7 +250,7 @@ class CatalogOrderViewModel @Inject constructor(
         key: String,
         direction: Int,
     ): List<String>? {
-        if (!key.isMovableKey()) return null
+        if (!key.startsWith("collection_")) return null
         val pinnedKeys = pinnedItemKeys()
         if (key in pinnedKeys) return null
         val items = _uiState.value.items
@@ -262,13 +260,13 @@ class CatalogOrderViewModel @Inject constructor(
         val newIndex: Int
         if (direction < 0) {
             var scanIdx = currentIndex - 1
-            while (scanIdx >= 0 && draft[scanIdx].isMovableKey()) {
+            while (scanIdx >= 0 && draft[scanIdx].startsWith("collection_")) {
                 scanIdx--
             }
             if (scanIdx < 0) return null
             val targetAddonId = items.firstOrNull { it.key == draft[scanIdx] }?.addonId
                 ?: return null
-            while (scanIdx > 0 && !draft[scanIdx - 1].isMovableKey() &&
+            while (scanIdx > 0 && !draft[scanIdx - 1].startsWith("collection_") &&
                 items.firstOrNull { it.key == draft[scanIdx - 1] }?.addonId == targetAddonId
             ) {
                 scanIdx--
@@ -276,13 +274,13 @@ class CatalogOrderViewModel @Inject constructor(
             newIndex = scanIdx
         } else {
             var scanIdx = currentIndex + 1
-            while (scanIdx < draft.size && draft[scanIdx].isMovableKey()) {
+            while (scanIdx < draft.size && draft[scanIdx].startsWith("collection_")) {
                 scanIdx++
             }
             if (scanIdx >= draft.size) return null
             val targetAddonId = items.firstOrNull { it.key == draft[scanIdx] }?.addonId
                 ?: return null
-            while (scanIdx < draft.lastIndex && !draft[scanIdx + 1].isMovableKey() &&
+            while (scanIdx < draft.lastIndex && !draft[scanIdx + 1].startsWith("collection_") &&
                 items.firstOrNull { it.key == draft[scanIdx + 1] }?.addonId == targetAddonId
             ) {
                 scanIdx++
@@ -332,7 +330,7 @@ class CatalogOrderViewModel @Inject constructor(
         if (addonKeys.isEmpty()) return pinnedItems + unpinnedItems
         val collectionKeys = unpinnedItems.asSequence()
             .map { it.key }
-            .filter { it.isMovableKey() }
+            .filter { it.startsWith("collection_") }
             .toSet()
         val orderedKeys = computeFollowAddonsOrderKeys(
             addonKeys = addonKeys,
@@ -372,7 +370,6 @@ class CatalogOrderViewModel @Inject constructor(
                 layoutPreferenceDataStore.disabledHomeCatalogKeys,
                 layoutPreferenceDataStore.customCatalogTitles,
                 layoutPreferenceDataStore.followAddonsOrder,
-                combine(homeLiveRows.rows, homeLiveRows.names) { rows, names -> rows to names },
             ) { values ->
                 @Suppress("UNCHECKED_CAST")
                 val addons = values[0] as List<Addon>
@@ -385,8 +382,6 @@ class CatalogOrderViewModel @Inject constructor(
                 @Suppress("UNCHECKED_CAST")
                 val customTitles = values[4] as Map<String, String>
                 val followAddons = values[5] as Boolean
-                @Suppress("UNCHECKED_CAST")
-                val live = values[6] as Pair<List<com.nuvio.tv.livetv.home.HomeLiveRow>, Map<String, String>>
                 persistedDisabledKeys = disabledKeys
 
                 val items = buildOrderedCatalogItems(
@@ -395,9 +390,7 @@ class CatalogOrderViewModel @Inject constructor(
                     savedOrderKeys = savedOrderKeys,
                     disabledKeys = disabledKeys,
                     customTitles = customTitles,
-                    followAddonsOrder = followAddons,
-                    liveRows = live.first,
-                    liveNames = live.second
+                    followAddonsOrder = followAddons
                 )
                 Triple(items, followAddons, savedOrderKeys)
             }.collectLatest { (orderedItems, followAddons, diskOrderKeys) ->
@@ -450,9 +443,7 @@ class CatalogOrderViewModel @Inject constructor(
         savedOrderKeys: List<String>,
         disabledKeys: Set<String>,
         customTitles: Map<String, String> = emptyMap(),
-        followAddonsOrder: Boolean = false,
-        liveRows: List<com.nuvio.tv.livetv.home.HomeLiveRow> = emptyList(),
-        liveNames: Map<String, String> = emptyMap()
+        followAddonsOrder: Boolean = false
     ): List<CatalogOrderItem> {
         val defaultEntries = buildDefaultCatalogEntries(addons)
         val collectionEntries = collections.map { collection ->
@@ -465,19 +456,8 @@ class CatalogOrderViewModel @Inject constructor(
                 isPinnedToTop = collection.pinToTop
             )
         }
-        // Live TV fork: each Live TV / Sports row (moves like a collection, never pinned).
-        val liveEntries = liveRows.map { row ->
-            CatalogOrderEntry(
-                key = row.key,
-                disableKey = row.key,
-                catalogName = liveNames[row.id] ?: row.title,
-                addonName = "",
-                typeLabel = row.kind,
-                liveRow = row
-            )
-        }
         val pinnedEntries = collectionEntries.filter { it.isPinnedToTop }
-        val unpinnedCollectionEntries = collectionEntries.filterNot { it.isPinnedToTop } + liveEntries
+        val unpinnedCollectionEntries = collectionEntries.filterNot { it.isPinnedToTop }
         val pinnedKeys = pinnedEntries.map { it.key }
         val pinnedKeySet = pinnedKeys.toSet()
         val allEntries = pinnedEntries + defaultEntries + unpinnedCollectionEntries
@@ -518,7 +498,7 @@ class CatalogOrderViewModel @Inject constructor(
         return effectiveOrder.mapIndexedNotNull { index, key ->
             val entry = availableMap[key] ?: return@mapIndexedNotNull null
             val displayName = customTitles[key]?.takeIf { it.isNotBlank() } ?: entry.catalogName
-            val isCollection = key.isMovableKey()
+            val isCollection = key.startsWith("collection_")
 
             val canMoveUp: Boolean
             val canMoveDown: Boolean
@@ -550,8 +530,7 @@ class CatalogOrderViewModel @Inject constructor(
                 isPinnedToTop = entry.isPinnedToTop,
                 canMoveUp = canMoveUp,
                 canMoveDown = canMoveDown,
-                canMove = canMoveUp || canMoveDown,
-                liveRow = entry.liveRow
+                canMove = canMoveUp || canMoveDown
             )
         }
     }
@@ -615,7 +594,7 @@ class CatalogOrderViewModel @Inject constructor(
             var i = 0
             while (i < result.size) {
                 val key = result[i]
-                if (!key.isMovableKey()) {
+                if (!key.startsWith("collection_")) {
                     i++
                     continue
                 }
@@ -625,7 +604,7 @@ class CatalogOrderViewModel @Inject constructor(
                     result.removeAt(i)
                     var insertPos = i
                     while (insertPos < result.size &&
-                        !result[insertPos].isMovableKey() &&
+                        !result[insertPos].startsWith("collection_") &&
                         addonIdForKey(result[insertPos]) == prevAddonId
                     ) {
                         insertPos++
@@ -647,7 +626,7 @@ class CatalogOrderViewModel @Inject constructor(
         addonIdForKey: (String) -> String?
     ): String? {
         for (j in index - 1 downTo 0) {
-            if (!order[j].isMovableKey()) {
+            if (!order[j].startsWith("collection_")) {
                 return addonIdForKey(order[j])
             }
         }
@@ -660,7 +639,7 @@ class CatalogOrderViewModel @Inject constructor(
         addonIdForKey: (String) -> String?
     ): String? {
         for (j in index + 1 until order.size) {
-            if (!order[j].isMovableKey()) {
+            if (!order[j].startsWith("collection_")) {
                 return addonIdForKey(order[j])
             }
         }
@@ -732,8 +711,6 @@ data class CatalogOrderItem(
     val canMoveUp: Boolean,
     val canMoveDown: Boolean,
     val canMove: Boolean,
-    /** Live TV fork: set for a Live TV or Sports row (it gets an Edit button). */
-    val liveRow: com.nuvio.tv.livetv.home.HomeLiveRow? = null,
 )
 
 private data class CatalogOrderEntry(
@@ -744,10 +721,5 @@ private data class CatalogOrderEntry(
     val addonName: String,
     val addonId: String = "",
     val typeLabel: String,
-    val isPinnedToTop: Boolean = false,
-    val liveRow: com.nuvio.tv.livetv.home.HomeLiveRow? = null
+    val isPinnedToTop: Boolean = false
 )
-
-/** Live TV fork: collections, Live TV rows and Sports rows move between addons' catalogs. */
-private fun String.isMovableKey(): Boolean =
-    startsWith("collection_") || com.nuvio.tv.livetv.home.isLiveHomeRowKey(this)

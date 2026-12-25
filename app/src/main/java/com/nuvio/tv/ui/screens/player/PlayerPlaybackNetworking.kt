@@ -74,7 +74,7 @@ internal object PlayerPlaybackNetworking {
         }
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
-            .dns(IPv4FirstDns(com.nuvio.tv.livetv.data.ForkDns.playback))
+            .dns(IPv4FirstDns())
             .socketFactory(PlaybackSocketFactory)
             .eventListenerFactory(PlaybackConnectionEvents)
             .sslSocketFactory(sslContext.socketFactory, trustAllManager)
@@ -99,9 +99,9 @@ internal object PlayerPlaybackNetworking {
             maxRequests = 64
             maxRequestsPerHost = 32
         }
-        OkHttpClient.Builder()
+        val http1Client = OkHttpClient.Builder()
             .dispatcher(dispatcher)
-            .dns(IPv4FirstDns(com.nuvio.tv.livetv.data.ForkDns.playback))
+            .dns(IPv4FirstDns())
             .socketFactory(PlaybackSocketFactory)
             .eventListenerFactory(PlaybackConnectionEvents)
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
@@ -118,10 +118,14 @@ internal object PlayerPlaybackNetworking {
                     chain.proceed(request)
                 } catch (e: SSLException) {
                     // Fallback to trust-all client if standard system SSL fails (e.g. self-signed local server)
-                    com.nuvio.vpn.android.VpnHttpClient.wrap(trustAllPlaybackHttpClient).newCall(request).execute()
+                    trustAllPlaybackHttpClient.newCall(request).execute()
                 }
             }
             .build()
+        withHttp2Fallback(
+            http1Client = http1Client,
+            retryCodes = HTTP2_UPGRADE_ONLY_CODES
+        )
     }
 
     internal fun isBrowserUserAgent(userAgent: String?): Boolean =
@@ -223,30 +227,47 @@ internal object PlayerPlaybackNetworking {
     }
 
     /**
-     * Hosts that rejected an HTTP/1.1 request with 403 but accepted the same request over HTTP/2.
-     * Kept in memory only (never persisted) so later requests to that host skip the failing
-     * HTTP/1.1 attempt. Bounded so it can never grow without limit.
+     * Hosts that rejected an HTTP/1.1 request with 403 or 426 (Upgrade Required) but accepted
+     * the same request over HTTP/2. Kept in memory only (never persisted) so later requests to
+     * that host skip the failing HTTP/1.1 attempt. Bounded so it can never grow without limit.
      */
     private val http2Hosts: MutableSet<String> =
         Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private const val HTTP2_HOSTS_MAX = 64
+    private val HTTP2_UPGRADE_ONLY_CODES = setOf(426)
+    private val HTTP2_PROXY_FALLBACK_CODES = setOf(403, 426)
+
+    private object Http2DelegatedTag
+
+    internal fun clearHttp2HostsForTest() {
+        http2Hosts.clear()
+    }
 
     /**
-     * Playback stays on HTTP/1.1. Only for streams that carry addon proxyHeaders: if a request
-     * gets 403 over HTTP/1.1, it is repeated once over HTTP/2 (ALPN, falling back to HTTP/1.1).
-     * A successful retry marks the host, so the following requests go straight to HTTP/2.
-     * Cleartext URLs never negotiate HTTP/2 and are left alone. If the retry also fails, the
-     * original 403 is returned unchanged.
+     * Playback stays on HTTP/1.1 by default. If an HTTPS request gets a protocol-upgrade refusal
+     * (426 Upgrade Required on any playback client, or 403 on streams carrying addon proxyHeaders),
+     * it is repeated once over HTTP/2 (ALPN, falling back to HTTP/1.1). A successful retry marks
+     * the host so subsequent requests go straight to HTTP/2. Cleartext URLs never negotiate HTTP/2
+     * and are left alone. If the retry also fails, the original response is returned unchanged.
      */
-    private class Http2On403Interceptor(private val http2Client: OkHttpClient) : Interceptor {
+    private class Http2FallbackInterceptor(
+        private val http2Client: OkHttpClient,
+        private val retryCodes: Set<Int>
+    ) : Interceptor {
         override fun intercept(chain: Interceptor.Chain): Response {
             val request = chain.request()
+            if (request.tag(Http2DelegatedTag::class.java) != null) {
+                return chain.proceed(request)
+            }
             if (!request.url.isHttps) return chain.proceed(request)
             val host = request.url.host
             if (host in http2Hosts) return http2Client.newCall(request).execute()
 
-            val response = chain.proceed(request)
-            if (response.code != 403) return response
+            val forwarded = request.newBuilder()
+                .tag(Http2DelegatedTag::class.java, Http2DelegatedTag)
+                .build()
+            val response = chain.proceed(forwarded)
+            if (response.code !in retryCodes) return response
 
             val retry = try {
                 http2Client.newCall(request).execute()
@@ -265,18 +286,41 @@ internal object PlayerPlaybackNetworking {
         }
     }
 
-    internal fun withHttp2On403Fallback(http1Client: OkHttpClient): OkHttpClient {
-        // Same client (same pool, dispatcher, SSL fallback and network interceptors) but allowed
-        // to negotiate HTTP/2. It does not contain Http2On403Interceptor (so it cannot loop) or
-        // UserAgentFallbackInterceptor (so a UA rejection cannot falsely mark a host as HTTP/2).
+    private fun withHttp2Fallback(
+        http1Client: OkHttpClient,
+        retryCodes: Set<Int>
+    ): OkHttpClient {
+        // Same client (same pool, dispatcher, SSL fallback, cookieJar and network interceptors)
+        // but allowed to negotiate HTTP/2. It does not contain Http2FallbackInterceptor (so it
+        // cannot loop) or UserAgentFallbackInterceptor (so a UA rejection cannot falsely mark a
+        // host as HTTP/2).
         val http2Client = http1Client.newBuilder()
-            .apply { interceptors().removeAll { it is UserAgentFallbackInterceptor } }
+            .apply {
+                interceptors().removeAll {
+                    it is UserAgentFallbackInterceptor || it is Http2FallbackInterceptor
+                }
+            }
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .build()
-        return http1Client.newBuilder()
-            .addInterceptor(Http2On403Interceptor(http2Client))
-            .build()
+        val builder = http1Client.newBuilder()
+        val interceptor = Http2FallbackInterceptor(http2Client, retryCodes)
+        val existingIndex = builder.interceptors().indexOfFirst { it is Http2FallbackInterceptor }
+        if (existingIndex >= 0) {
+            // Place caller-scoped fallback before the base interceptor so the caller's http2Client
+            // (which includes proxyHeaders / custom socketFactory / cookieJar) owns both the
+            // http2Hosts fast path and the retry, while Http2DelegatedTag makes inner ones no-ops.
+            builder.interceptors().add(existingIndex, interceptor)
+        } else {
+            builder.addInterceptor(interceptor)
+        }
+        return builder.build()
     }
+
+    internal fun withHttp2On403Fallback(http1Client: OkHttpClient): OkHttpClient =
+        withHttp2Fallback(http1Client, HTTP2_PROXY_FALLBACK_CODES)
+
+    internal fun withHttp2On426Fallback(http1Client: OkHttpClient): OkHttpClient =
+        withHttp2Fallback(http1Client, HTTP2_UPGRADE_ONLY_CODES)
 
     fun createHttpClient(
         defaultHeaders: Map<String, String> = emptyMap(),
@@ -312,8 +356,7 @@ internal object PlayerPlaybackNetworking {
     @UnstableApi
     fun createHttpDataSourceFactory(
         defaultHeaders: Map<String, String> = emptyMap(),
-        useLongReadTimeout: Boolean = false,
-        recordVpnMedia: Boolean = true,
+        useLongReadTimeout: Boolean = false
     ): DataSource.Factory {
         val requestHeaders = defaultHeaders.mapNotNull { (rawKey, rawValue) ->
             val key = rawKey.trim()
@@ -325,23 +368,21 @@ internal object PlayerPlaybackNetworking {
             }
         }.toMap()
         val client = createHttpClient(requestHeaders, useLongReadTimeout)
-        val httpFactory = OkHttpDataSource.Factory(com.nuvio.vpn.android.VpnHttpClient.wrap(client)).apply {
+        val httpFactory = OkHttpDataSource.Factory(client).apply {
             setDefaultRequestProperties(requestHeaders)
             if (requestHeaders.none { it.key.equals("User-Agent", ignoreCase = true) }) {
                 setUserAgent(PlayerMediaSourceFactory.DEFAULT_USER_AGENT)
             }
         }
-        val observed = if (recordVpnMedia) com.nuvio.vpn.android.VpnByteBufferDataSources.observe(httpFactory) else httpFactory
-        return LoggingDataSourceFactory(observed, "HTTP")
+        return LoggingDataSourceFactory(httpFactory, "HTTP")
     }
 
     @UnstableApi
     fun createDataSourceFactory(
         context: android.content.Context,
-        defaultHeaders: Map<String, String> = emptyMap(),
-        recordVpnMedia: Boolean = true,
+        defaultHeaders: Map<String, String> = emptyMap()
     ): DataSource.Factory {
-        return DefaultDataSource.Factory(context, createHttpDataSourceFactory(defaultHeaders, recordVpnMedia = recordVpnMedia))
+        return DefaultDataSource.Factory(context, createHttpDataSourceFactory(defaultHeaders))
     }
 
     fun openConnection(
@@ -352,7 +393,7 @@ internal object PlayerPlaybackNetworking {
         readTimeoutMs: Int,
         range: String? = null
     ): HttpURLConnection {
-        return com.nuvio.vpn.android.VpnHttpClient.openConnection(URL(url)).apply {
+        return (URL(url).openConnection() as HttpURLConnection).apply {
             instanceFollowRedirects = true
             connectTimeout = connectTimeoutMs
             readTimeout = readTimeoutMs

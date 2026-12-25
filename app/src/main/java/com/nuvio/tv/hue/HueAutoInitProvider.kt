@@ -2724,6 +2724,20 @@ object HueOverlayController : Application.ActivityLifecycleCallbacks {
             appendLine("Light Sync: enabled=$isSyncEnabled | Surface Mode=${hdrSurfaceModeLabel()} | View=${activeVideoView?.javaClass?.simpleName ?: "none"} (lastReadback=${lastReadbackDurationMs}ms, captured=$framesCapturedCount)")
             appendLine("Hue Bridge: ip=$bridgeIp ($activeScheme) user=${if (hueUsername.isNotEmpty()) "${hueUsername.take(6)}..." else "UNPAIRED"} | Zones L:${leftLights.joinToString(",")} C:${centerLights.joinToString(",")} R:${rightLights.joinToString(",")} | hueOk=$hueOkCount hueErr=$hueErrCount (lastErr=$lastHueError)")
             appendLine("Govee LAN : enabled=$goveeEnabled | Zones L:${goveeLeftIps.joinToString(",")} C:${goveeCenterIps.joinToString(",")} R:${goveeRightIps.joinToString(",")} | goveeSent=$goveeSentCount | lastSampledRgb=$lastSampledRgbSummary")
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R && ::appContext.isInitialized) {
+                runCatching {
+                    val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                    val exits = am?.getHistoricalProcessExitReasons(appContext.packageName, 0, 3).orEmpty()
+                    if (exits.isNotEmpty()) {
+                        appendLine()
+                        appendLine(">>> RECENT ANDROID PROCESS EXITS <<<")
+                        val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                        for (e in exits) {
+                            appendLine("- ${fmt.format(java.util.Date(e.timestamp))} | reason=${e.reason} status=${e.status} pss=${e.pss / 1024}MB rss=${e.rss / 1024}MB desc=${e.description ?: "none"}")
+                        }
+                    }
+                }
+            }
             appendLine()
             if (savedCrashes.isNotEmpty()) {
                 appendLine(">>> SAVED CRASH REPORTS <<<")

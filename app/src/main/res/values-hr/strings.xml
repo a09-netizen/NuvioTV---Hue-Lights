@@ -493,7 +493,6 @@
     <string name="settings_layout">Izgled</string>
     <string name="settings_content_discovery">Sadržaj i otkrivanje</string>
     <string name="settings_content_discovery_subtitle">Dodaci, pluginovi, katalozi i izvori za otkrivanje</string>
-    <string name="settings_content_discovery_addons_subtitle">Upravljaj dodacima, redoslijedom kataloga i kolekcijama</string>
     <string name="settings_content_discovery_plugins_subtitle">Upravljaj repozitorijima i pružateljima streamova</string>
     <string name="settings_plugins">Pluginovi</string>
     <string name="settings_plugins_subtitle">Repozitoriji i pružatelji</string>
@@ -3241,7 +3240,6 @@
 
     <!-- Oznake uloga suradnika -->
     <string name="contributor_role_translator">Prevoditelj</string>
-    <string name="contributor_role_maintainer">Održavatelj</string>
 
     <!-- Mrežne / API pogreške -->
     <string name="network_error_empty_response_body">Prazno tijelo odgovora</string>
@@ -3569,8 +3567,6 @@
     <string name="shuffle_save_failed">Nije moguće ažurirati nasumičnu reprodukciju. Pokušaj ponovno.</string>
     <string name="shuffle_change_selection">Odaberi epizode</string>
     <string name="shuffle_badge">Nasumična reprodukcija epizoda uključena</string>
-    <string name="settings_home_screen_rows">Retci početnog zaslona</string>
-    <string name="settings_home_screen_rows_subtitle">Odaberite redoslijed redaka na početnom zaslonu</string>
     <string name="autosync_setting_title">Automatska sinkronizacija titlova</string>
     <string name="autosync_setting_description">Uskladi vrijeme odabranih titlova iz dodatka s titlovima ugrađenima u video.</string>
     <string name="autosync_tolerance_title">Tolerancija automatske sinkronizacije</string>

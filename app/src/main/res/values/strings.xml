@@ -218,6 +218,7 @@
     <string name="detail_added_to_library">Added to library</string>
     <string name="cd_in_library">In library</string>
     <string name="detail_removed_from_library">Removed from library</string>
+    <string name="library_added_to_status">Added to %1$s</string>
     <string name="detail_episode_marked_watched">Episode marked as watched</string>
     <string name="detail_episode_marked_unwatched">Episode marked as unwatched</string>
     <string name="detail_episode_marked_rewatched">Episode marked as rewatched</string>
@@ -327,10 +328,6 @@
     <string name="detail_lists_fallback">Lists</string>
     <string name="detail_lists_subtitle">Select which lists should include this title.</string>
     <string name="action_save">Save</string>
-    <string name="iptv_rec_rename_title">Rename recording</string>
-    <string name="iptv_rec_rename">Rename</string>
-    <string name="iptv_rec_rename_hint">Recording name</string>
-    <string name="iptv_rec_rename_saving">Saving…</string>
     <string name="action_saving">Saving…</string>
 
     <string name="appearance_language">App Language</string>
@@ -493,9 +490,9 @@
     <string name="settings_layout">Layout</string>
     <string name="settings_content_discovery">Content &amp; Discovery</string>
     <string name="settings_content_discovery_subtitle">Add-ons, plugins, catalogs, and discovery sources</string>
-    <string name="settings_home_screen_rows">Home Screen Rows</string>
-    <string name="settings_home_screen_rows_subtitle">Choose the order of rows on your home screen</string>
-    <string name="settings_content_discovery_addons_subtitle">Manage add-ons, catalog order, and collections</string>
+    <string name="settings_content_discovery_addons_list_subtitle">Install, remove, and order your add-ons</string>
+    <string name="settings_content_discovery_section_sources">Sources</string>
+    <string name="settings_content_discovery_section_home">Home</string>
     <string name="settings_content_discovery_plugins_subtitle">Manage repositories and stream providers</string>
     <string name="settings_plugins">Plugins</string>
     <string name="settings_plugins_subtitle">Repositories and providers</string>
@@ -2216,14 +2213,6 @@
     <string name="search_voice_unavailable">Voice search is unavailable on this device.</string>
     <string name="search_no_results_title">No Results</string>
     <string name="search_no_results_subtitle">Try searching with different keywords</string>
-    <string name="search_placeholder_live">Search channels &amp; shows</string>
-    <string name="search_placeholder_on_demand">Search On Demand</string>
-    <string name="search_placeholder_live_on_demand">Search channels, shows &amp; On Demand</string>
-    <string name="search_start_subtitle_live">Type a channel name, number or show</string>
-    <string name="search_start_subtitle_on_demand">Type a movie or series name</string>
-    <string name="search_no_results_live">No channels or shows found</string>
-    <string name="search_no_results_on_demand">Nothing found in On Demand</string>
-    <string name="search_no_results_live_on_demand">No channels, shows or On Demand found</string>
     <string name="search_error_no_catalogs">No searchable catalogs found in installed addons</string>
 
     <string name="library_syncing">Syncing Trakt library\u2026</string>
@@ -3292,7 +3281,6 @@
 
     <!-- Contributor role badges -->
     <string name="contributor_role_translator">Translator</string>
-    <string name="contributor_role_maintainer">Maintainer</string>
 
     <!-- Network / safe API errors -->
     <string name="network_error_empty_response_body">Empty response body</string>
@@ -3459,8 +3447,6 @@
     <string name="playback_net_nuvio_performance_mode_not_supported">This feature is not supported by your device.</string>
     <string name="playback_buffer_custom">Custom Playback Buffers</string>
     <string name="playback_buffer_custom_sub">Override Media3\'s default buffering with the values below. When off, the player uses Media3\'s stock buffer durations and target size.</string>
-    <string name="playback_buffer_adaptive">Adaptive Buffer Limit (Experimental)</string>
-    <string name="playback_buffer_adaptive_sub">Reduce how much ExoPlayer downloads ahead during movies and episodes when memory is low. Applies the next time you open playback.</string>
     <string name="playback_buffer_header">Buffer</string>
     <string name="playback_buffer_warning">These settings affect buffering behavior. Incorrect values may cause playback issues.</string>
     <string name="playback_buffer_min">Min Buffer Duration</string>
@@ -3635,11 +3621,33 @@
     <string name="autosync_label_synced">Auto synced</string>
     <string name="autosync_status_title">Auto Sync Status</string>
     <string name="autosync_status_synced">Synced</string>
+    <string name="autosync_status_partial">Partially synced</string>
     <string name="autosync_status_not_needed">Not needed</string>
     <string name="autosync_status_in_progress">In progress</string>
     <string name="autosync_status_no_fit">May not match</string>
     <string name="autosync_status_no_reference">No embedded subtitles</string>
     <string name="autosync_status_failed">Failed</string>
+    <string name="autosync_status_disabled">Turned off</string>
+    <string name="subtitle_sync_panel_title">Subtitle sync</string>
+    <string name="subtitle_sync_force_audio">Sync to audio</string>
+    <string name="subtitle_sync_force_audio_desc">Ignore the embedded subtitles and match this subtitle to the dialogue</string>
+    <string name="subtitle_sync_use_embedded">Sync to embedded subtitles</string>
+    <string name="subtitle_sync_use_embedded_desc">Go back to the timing matched with the subtitles in the video</string>
+    <string name="subtitle_sync_disable">Turn off auto sync</string>
+    <string name="subtitle_sync_disable_desc">Show this subtitle with its original timing</string>
+    <string name="subtitle_sync_enable">Turn on auto sync</string>
+    <string name="subtitle_sync_enable_desc">Sync this subtitle again</string>
+    <string name="subtitle_sync_stat_source">Synced to</string>
+    <string name="subtitle_sync_source_embedded">Embedded subtitles</string>
+    <string name="subtitle_sync_source_audio">Audio</string>
+    <string name="subtitle_sync_stat_offset">Current shift</string>
+    <string name="subtitle_sync_stat_offset_kept">Measured shift (not applied)</string>
+    <string name="subtitle_sync_stat_speed">Speed correction</string>
+    <string name="subtitle_sync_stat_segments">Parts with different shifts</string>
+    <string name="subtitle_sync_stat_coverage">Matched lines</string>
+    <string name="subtitle_sync_stat_user_delay">Your delay</string>
+    <string name="player_subtitles_turned_on">Subtitles on</string>
+    <string name="player_subtitles_turned_off">Subtitles off</string>
     <string name="stream_resume_from_time">Resume from %1$s</string>
     <string name="stream_resume_from_percent">Resume from %1$d%%</string>
     <string name="player_disc_titles">Disc titles</string>
@@ -3651,35 +3659,4 @@
         <item quantity="one">%d clip</item>
         <item quantity="other">%d clips</item>
     </plurals>
-    <string name="livetv_guide_filters">Channel filters</string>
-    <string name="livetv_guide_filtered">Filtered</string>
-    <string name="livetv_guide_filter_language">Language</string>
-    <string name="livetv_guide_filter_listings">Provider listings</string>
-    <string name="livetv_guide_filter_all">All</string>
-    <string name="livetv_guide_filter_unknown">Unknown language</string>
-    <string name="livetv_guide_filter_include_unknown">Include unknown languages</string>
-    <string name="livetv_guide_filter_on">On</string>
-    <string name="livetv_guide_filter_off">Off</string>
-    <string name="livetv_guide_filter_has_listings">Has listings</string>
-    <string name="livetv_guide_filter_no_listings">No listings</string>
-    <string name="livetv_guide_filter_placeholder">Channel name or placeholder only</string>
-    <string name="livetv_guide_filter_clear">Clear filters</string>
-    <string name="livetv_guide_filter_language_help">Uses playlist language labels. The English guide shows an English event title when available and hides dedicated events with clearly non-English titles. Other unlabeled feeds follow Include unknown languages.</string>
-    <string name="livetv_guide_dedicated_event">Live event</string>
-    <string name="livetv_guide_filter_listings_help">Checks your provider guide for the next 24 hours.</string>
-    <string name="livetv_guide_filter_checking">Checking provider listings…</string>
-    <string name="livetv_guide_filter_unavailable">Provider listings are unavailable</string>
-    <string name="livetv_guide_filter_empty">No channels match these filters</string>
-    <string name="livetv_guide_filter_empty_help">Change or clear Channel filters in the guide\'s ⚙ menu to show more channels.</string>
-    <string name="livetv_guide_channel_name_schedule">From channel name</string>
-    <string name="livetv_guide_channel_name_estimated">From channel name · estimated end</string>
-    <string name="iptv_recording_optimization">Recording optimization</string>
-    <string name="iptv_recording_optimization_off">Off</string>
-    <string name="iptv_recording_optimization_note">Compress new finished recordings on this device or USB to HEVC. This choice stays on this device. Some picture detail may be lost. Runs while the app is open and playback is stopped. The screen stays awake during conversion. Requires a supported hardware encoder and temporary free space. The original is kept if conversion is unsupported or does not save space. Shared-folder recordings stay in their original format.</string>
-    <string name="iptv_recording_optimization_cancel">Cancel HEVC conversion</string>
-    <string name="iptv_recording_optimization_heading">Recording optimization</string>
-    <string name="main_settings_search_title">Search Settings</string>
-    <string name="main_settings_search_hint">Enter a setting name or keyword</string>
-    <string name="main_settings_search_submit">Search</string>
-    <string name="main_settings_search_empty">No settings found.</string>
 </resources>

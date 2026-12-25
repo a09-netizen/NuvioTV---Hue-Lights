@@ -1,5 +1,6 @@
 package com.nuvio.tv.data.trakt
 
+import android.os.SystemClock
 import android.util.Log
 import com.nuvio.tv.core.profile.ProfileManager
 import com.nuvio.tv.core.tracking.TrackingRefreshGate
@@ -19,20 +20,33 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.UUID
 
 @Singleton
-class TraktSyncRepository @Inject constructor(
+class TraktSyncRepository internal constructor(
     private val engine: TraktSyncEngine,
     private val storage: TraktSyncStorage,
     private val authService: TraktAuthService,
-    private val profileManager: ProfileManager
+    private val profileManager: ProfileManager,
+    private val elapsedMs: () -> Long
 ) {
+    @Inject
+    constructor(
+        engine: TraktSyncEngine,
+        storage: TraktSyncStorage,
+        authService: TraktAuthService,
+        profileManager: ProfileManager
+    ) : this(engine, storage, authService, profileManager, SystemClock::elapsedRealtime)
+
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false; explicitNulls = false }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val loadMutex = Mutex()
     private val snapshotMutex = Mutex()
     private val refreshGate = TrackingRefreshGate()
+    // Accessed only inside refreshGate. A profile reload must not discard a server deadline.
+    private val activityLimits = mutableListOf<ActivityLimit>()
     private val _state = MutableStateFlow(TraktSyncState())
     private val _projection = MutableStateFlow(TraktSnapshotProjection.Empty)
     private var loadedProfileId: Int? = null
@@ -69,13 +83,15 @@ class TraktSyncRepository @Inject constructor(
         ensureLoaded()
         val profileId = profileManager.activeProfileId.value
         val generation = profileGeneration
-        val authenticated = authService.getCurrentAuthState().isAuthenticated
+        val auth = authService.getCurrentAuthState()
+        val account = auth.userSlug ?: auth.username
         refreshGate.runIfNeeded(
             profileGeneration = generation,
             shouldRun = {
                 val current = _state.value
-                authenticated &&
+                auth.isAuthenticated &&
                     isCurrent(profileId, generation) &&
+                    !isActivityLimited(profileId, account) &&
                     shouldRunTraktRefresh(
                         intent = intent,
                         lastCheckedAtEpochMs = current.snapshot.lastCheckedAtEpochMs,
@@ -84,7 +100,7 @@ class TraktSyncRepository @Inject constructor(
                     )
             }
         ) {
-            refreshSnapshot(profileId, generation)
+            refreshSnapshot(profileId, generation, account)
         }
     }
 
@@ -110,18 +126,18 @@ class TraktSyncRepository @Inject constructor(
             val current = _state.value
             val snapshot = current.snapshot.applyReceipt(receipt)
             if (snapshot == current.snapshot) return@withLock
-            val projection = buildProjection(snapshot)
-            storage.save(profileId, encodeSnapshot(snapshot))
+            val projection = projectionFor(current.snapshot, snapshot)
+            val stored = store(profileId, current.snapshot, snapshot)
             if (isCurrent(profileId, generation)) {
                 _projection.value = projection
-                _state.value = current.copy(snapshot = snapshot)
+                _state.value = current.copy(snapshot = stored)
             }
         }
     }
 
     private suspend fun loadProfile(profileId: Int) = loadMutex.withLock {
         if (loadedProfileId == profileId) return@withLock
-        val snapshot = storage.load(profileId)
+        val persisted = storage.load(profileId)
             ?.trim()
             ?.takeIf(String::isNotEmpty)
             ?.let { payload ->
@@ -129,7 +145,25 @@ class TraktSyncRepository @Inject constructor(
                     .onFailure { error -> Log.w(TAG, "Unable to decode Trakt snapshot", error) }
                     .getOrNull()
             }
-            ?: TraktSyncSnapshot()
+        val playback = persisted?.let { stored ->
+            storage.loadPlayback(profileId)
+                ?.trim()
+                ?.takeIf(String::isNotEmpty)
+                ?.let { payload ->
+                    runCatching { decodePlayback(payload) }
+                        .onFailure { error -> Log.w(TAG, "Unable to decode Trakt playback", error) }
+                        .getOrNull()
+                }
+                ?.takeIf { it.storageRevision == stored.storageRevision }
+        }
+        val snapshot = playback?.let { stored ->
+            persisted?.copy(
+                playback = stored.playback,
+                activities = stored.activities,
+                lastSyncedAtEpochMs = stored.lastSyncedAtEpochMs,
+                lastCheckedAtEpochMs = stored.lastCheckedAtEpochMs
+            )
+        } ?: persisted ?: TraktSyncSnapshot()
         val projection = buildProjection(snapshot)
         if (profileId == profileManager.activeProfileId.value) {
             loadedProfileId = profileId
@@ -138,7 +172,25 @@ class TraktSyncRepository @Inject constructor(
         }
     }
 
-    private suspend fun refreshSnapshot(profileId: Int, generation: Long) = snapshotMutex.withLock {
+    private class ActivityLimit(
+        val profileId: Int,
+        var account: String?,
+        val startedMs: Long,
+        val delayMs: Long
+    )
+
+    private fun isActivityLimited(profileId: Int, account: String?): Boolean {
+        if (activityLimits.isEmpty()) return false
+        val now = elapsedMs()
+        activityLimits.removeAll { now - it.startedMs >= it.delayMs }
+        if (account == null) return activityLimits.any { it.profileId == profileId }
+
+        // Device login saves credentials first. Carry the original deadline over once we know the account.
+        activityLimits.firstOrNull { it.profileId == profileId && it.account == null }?.account = account
+        return activityLimits.any { it.account == account }
+    }
+
+    private suspend fun refreshSnapshot(profileId: Int, generation: Long, account: String?) = snapshotMutex.withLock {
         if (!isCurrent(profileId, generation)) return@withLock
         val previous = _state.value
         _state.value = previous.copy(isLoading = true)
@@ -148,6 +200,9 @@ class TraktSyncRepository @Inject constructor(
             throw error
         } catch (error: Throwable) {
             Log.w(TAG, "Trakt sync failed", error)
+            if (error is TraktActivityRateLimit) {
+                activityLimits += ActivityLimit(profileId, account, elapsedMs(), error.retryAfterMs)
+            }
             if (isCurrent(profileId, generation)) {
                 _state.value = previous.copy(
                     isLoading = false,
@@ -159,18 +214,57 @@ class TraktSyncRepository @Inject constructor(
             return@withLock
         }
         if (!isCurrent(profileId, generation)) return@withLock
-        val unchanged = result.watchedMovies === previous.snapshot.watchedMovies &&
-            result.watchedShows === previous.snapshot.watchedShows &&
-            result.playback === previous.snapshot.playback &&
-            result.droppedShows === previous.snapshot.droppedShows &&
-            result.ratings === previous.snapshot.ratings
-        val projection = if (unchanged) _projection.value else buildProjection(result)
-        storage.save(profileId, encodeSnapshot(result))
+        val projection = projectionFor(previous.snapshot, result)
+        val stored = store(profileId, previous.snapshot, result)
         if (isCurrent(profileId, generation)) {
             _projection.value = projection
-            _state.value = TraktSyncState(snapshot = result, hasLoaded = true)
+            _state.value = TraktSyncState(snapshot = stored, hasLoaded = true)
         }
     }
+
+    private suspend fun projectionFor(previous: TraktSyncSnapshot, next: TraktSyncSnapshot): TraktSnapshotProjection =
+        when {
+            !next.hasSameListsAs(previous) -> buildProjection(next)
+            next.playback === previous.playback -> _projection.value
+            else -> withContext(Dispatchers.Default) { _projection.value.withUpdatedPlayback(next) }
+        }
+
+    private suspend fun store(profileId: Int, previous: TraktSyncSnapshot, next: TraktSyncSnapshot): TraktSyncSnapshot {
+        if (!next.hasSameListsAs(previous)) {
+            val stored = next.copy(storageRevision = UUID.randomUUID().toString())
+            storage.save(profileId, encodeSnapshot(stored))
+            return stored
+        }
+        val stored = next.copy(storageRevision = previous.storageRevision)
+        if (stored.playback == previous.playback && stored.activities == previous.activities) return stored
+        storage.savePlayback(profileId, encodePlayback(stored))
+        return stored
+    }
+
+    private fun TraktSyncSnapshot.hasSameListsAs(previous: TraktSyncSnapshot): Boolean =
+        previous.isInitialized &&
+            isInitialized &&
+            schemaVersion == previous.schemaVersion &&
+            watchedMovies === previous.watchedMovies &&
+            watchedShows === previous.watchedShows &&
+            droppedShows === previous.droppedShows &&
+            ratings === previous.ratings
+
+    private suspend fun encodePlayback(snapshot: TraktSyncSnapshot): String =
+        withContext(Dispatchers.Default) {
+            json.encodeToString(
+                TraktStoredPlayback(
+                    storageRevision = snapshot.storageRevision,
+                    playback = snapshot.playback,
+                    activities = snapshot.activities,
+                    lastSyncedAtEpochMs = snapshot.lastSyncedAtEpochMs,
+                    lastCheckedAtEpochMs = snapshot.lastCheckedAtEpochMs
+                )
+            )
+        }
+
+    private suspend fun decodePlayback(payload: String): TraktStoredPlayback =
+        withContext(Dispatchers.Default) { json.decodeFromString(payload) }
 
     private fun isCurrent(profileId: Int, generation: Long): Boolean =
         profileId == profileManager.activeProfileId.value && generation == profileGeneration
@@ -188,3 +282,12 @@ class TraktSyncRepository @Inject constructor(
         const val TAG = "TraktSync"
     }
 }
+
+@Serializable
+private data class TraktStoredPlayback(
+    val storageRevision: String? = null,
+    val playback: List<TraktSyncPlayback> = emptyList(),
+    val activities: TraktSyncActivities? = null,
+    val lastSyncedAtEpochMs: Long? = null,
+    val lastCheckedAtEpochMs: Long? = null
+)

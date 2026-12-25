@@ -102,11 +102,7 @@ class CatalogOrderViewModelTest {
             collectionsDataStore = collectionsStore,
             layoutPreferenceDataStore = layoutPrefs,
             homeCatalogSettingsSyncService = syncService,
-            serverCatalog = serverCatalog,
-            homeLiveRows = mockk(relaxed = true) {
-                every { rows } returns MutableStateFlow(emptyList())
-                every { names } returns MutableStateFlow(emptyMap())
-            }
+            serverCatalog = serverCatalog
         )
         return Harness(vm, layoutPrefs, syncService, diskOrderFlow, followFlow)
     }

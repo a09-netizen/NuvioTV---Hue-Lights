@@ -209,13 +209,7 @@ class HomeEnrichmentRepositoryBoundaryTest {
                 every { premiereRefreshIds } returns kotlinx.coroutines.flow.flowOf(emptySet())
             },
             trailerPlayerPool = mockk(relaxed = true),
-            backgroundTrailerController = mockk(relaxed = true),
-            homeLiveRows = mockk(relaxed = true) {
-                every { shownRows } returns MutableStateFlow(emptyList())
-                every { names } returns MutableStateFlow(emptyMap())
-                every { emptyRowIds } returns MutableStateFlow(emptySet())
-                every { vodRows } returns MutableStateFlow(emptyMap())
-            }
+            backgroundTrailerController = mockk(relaxed = true)
         )
         viewModel.startupGracePeriodActive = false
         viewModel.externalMetaPrefetchEnabled = true

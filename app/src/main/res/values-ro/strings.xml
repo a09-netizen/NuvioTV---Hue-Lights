@@ -484,7 +484,6 @@
     <string name="settings_layout">Aranjament</string>
     <string name="settings_content_discovery">Conținut &amp; Descoperire</string>
     <string name="settings_content_discovery_subtitle">Addon-uri, plugin-uri, cataloage și surse de descoperire</string>
-    <string name="settings_content_discovery_addons_subtitle">Gestionează addon-uri, ordinea cataloagelor și colecțiile</string>
     <string name="settings_content_discovery_plugins_subtitle">Gestionează repository-uri și furnizori de stream-uri</string>
     <string name="settings_plugins">Plugin-uri</string>
     <string name="settings_plugins_subtitle">Repository-uri și furnizori</string>
@@ -2572,8 +2571,6 @@
     <string name="update_open_settings">Deschide Setările</string>
     <string name="update_install">Instalează</string>
     <string name="update_ignore">Ignoră</string>
-    <string name="settings_home_screen_rows">Rândurile ecranului de pornire</string>
-    <string name="settings_home_screen_rows_subtitle">Alege ordinea rândurilor de pe ecranul de pornire</string>
 
     <!-- Update flow errors -->
     <string name="update_error_check_failed">Verificarea actualizărilor a eșuat</string>
@@ -3215,7 +3212,6 @@
 
     <!-- Contributor role badges -->
     <string name="contributor_role_translator">Traducător</string>
-    <string name="contributor_role_maintainer">Responsabil proiect</string>
 
     <!-- Network / safe API errors -->
     <string name="network_error_empty_response_body">Răspuns gol de la server</string>

@@ -492,7 +492,6 @@
     <string name="settings_layout">תצוגה</string>
     <string name="settings_content_discovery">תוכן וגילוי</string>
     <string name="settings_content_discovery_subtitle">תוספים, פלאגינים, קטלוגים ומקורות גילוי</string>
-    <string name="settings_content_discovery_addons_subtitle">ניהול תוספים, סדר קטלוג ואוספים</string>
     <string name="settings_content_discovery_plugins_subtitle">ניהול מאגרים וספקי מקורות</string>
     <string name="settings_plugins">פלאגינים</string>
     <string name="settings_plugins_subtitle">מאגרים וספקים</string>
@@ -3266,7 +3265,6 @@
 
     <!-- Contributor role badges -->
     <string name="contributor_role_translator">תרגום</string>
-    <string name="contributor_role_maintainer">תחזוקה</string>
 
     <!-- Network / safe API errors -->
     <string name="network_error_empty_response_body">גוף תגובה ריק</string>
@@ -3613,8 +3611,6 @@
     <string name="autosync_status_failed">נכשל</string>
     <string name="stream_resume_from_time">המשך מ-%1$s</string>
     <string name="stream_resume_from_percent">המשך מ-%1$d%%</string>
-    <string name="settings_home_screen_rows">שורות במסך הבית</string>
-    <string name="settings_home_screen_rows_subtitle">בחרו את סדר השורות במסך הבית</string>
     <string name="player_disc_titles">כותרות הדיסק</string>
     <string name="player_disc_title_feature">סרט ראשי · %1$d דק׳</string>
     <string name="player_disc_title_extra">תוספת · %1$d דק׳</string>

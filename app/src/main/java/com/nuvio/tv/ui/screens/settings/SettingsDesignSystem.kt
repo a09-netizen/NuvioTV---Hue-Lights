@@ -757,8 +757,8 @@ internal fun SettingsToggleRow(
             if (enabled) onToggle()
         },
         modifier = modifier
-            .settingsSearchTarget(title, enabled)
             .fillMaxWidth()
+            .heightIn(min = 62.dp)
             .focusProperties { canFocus = enabled }
             .semantics {
                 if (!enabled) disabled()
@@ -778,11 +778,8 @@ internal fun SettingsToggleRow(
         scale = CardDefaults.scale(focusedScale = 1f, pressedScale = 1f)
     ) {
         Row(
-            // The minimum height on the row itself (as on action rows), so a title with no line
-            // under it sits in the middle instead of at the top of a taller card.
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 62.dp)
                 .padding(horizontal = 18.dp, vertical = NuvioTheme.spacing.md),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
@@ -850,7 +847,6 @@ internal fun SettingsActionRow(
     Card(
         onClick = { if (enabled) onClick() },
         modifier = modifier
-            .settingsSearchTarget(title, enabled)
             .padding(top = NuvioTheme.spacing.xxs, bottom = NuvioTheme.spacing.xxs)
             .fillMaxWidth()
             .focusProperties { canFocus = enabled }

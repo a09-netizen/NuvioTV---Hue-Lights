@@ -5,6 +5,7 @@ import android.util.Log
 import com.nuvio.tv.core.auth.AuthManager
 import com.nuvio.tv.core.plugin.PluginManager
 import com.nuvio.tv.core.profile.ProfileManager
+import com.nuvio.tv.data.local.ContinueWatchingEnrichmentCache
 import com.nuvio.tv.data.local.StartupSyncPreferences
 import com.nuvio.tv.data.local.effectivePluginProfileId
 import com.nuvio.tv.data.local.WatchProgressPreferences
@@ -13,7 +14,6 @@ import com.nuvio.tv.data.repository.LibraryRepositoryImpl
 import com.nuvio.tv.data.repository.WatchProgressRepositoryImpl
 import com.nuvio.tv.domain.model.AuthState
 import com.nuvio.tv.domain.model.LibrarySourceMode
-import com.nuvio.tv.livetv.data.BackgroundWork
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +50,22 @@ internal data class SurfacePullFreshness(
             nowMs >= pulledAtMs &&
             nowMs - pulledAtMs < minIntervalMs
     }
+}
+
+/**
+ * Drops Continue Watching snapshot entries of [profileId] whose watch progress no longer exists.
+ * Reads and writes target [profileId] explicitly, so a profile switch while the sync runs cannot
+ * filter or overwrite the snapshots of the profile that became active. The cache filters under one
+ * lock, so a snapshot the Home pipeline saves meanwhile is not overwritten with older rows.
+ */
+internal suspend fun evictDeletedContinueWatchingSnapshots(
+    profileId: Int,
+    watchProgressPreferences: WatchProgressPreferences,
+    cwEnrichmentCache: ContinueWatchingEnrichmentCache
+) {
+    val currentContentIds = watchProgressPreferences.getAllRawEntries(profileId)
+        .values.mapTo(mutableSetOf()) { it.contentId }
+    cwEnrichmentCache.retainSnapshotEntries(profileId, currentContentIds)
 }
 
 @Singleton
@@ -382,9 +398,6 @@ class StartupSyncService @Inject constructor(
 
         activityPullJob = scope.launch {
             if (delayMs > 0L) delay(delayMs)
-            // One activityPullJob owns this wait, so periodic/navigation requests coalesce.
-            // Playback progress saves and pushes use their separate services and keep running.
-            BackgroundWork.awaitOnDemandIdle()
             val currentState = authManager.authState.value as? AuthState.FullAccount ?: return@launch
             if (pullKey(currentState.userId) != key || startupPullJob?.isActive == true) return@launch
             val profileId = profileManager.activeProfileId.value
@@ -417,8 +430,6 @@ class StartupSyncService @Inject constructor(
 
         if (shouldUseSupabaseWatchProgressSync) {
             val watchedItemsSucceeded = pullWatchedItemsDelta(profileId)
-            BackgroundWork.awaitOnDemandIdle()
-            if (authManager.authState.value !is AuthState.FullAccount || profileManager.activeProfileId.value != profileId) return false
             val watchProgressSucceeded = syncWatchProgressDelta(
                 profileId = profileId,
                 pushUnsynced = true,
@@ -434,7 +445,6 @@ class StartupSyncService @Inject constructor(
     }
 
     private suspend fun pullPeriodicLibrary(): Boolean {
-        BackgroundWork.awaitOnDemandIdle()
         if (authManager.authState.value !is AuthState.FullAccount) return false
 
         val profileId = profileManager.activeProfileId.value
@@ -819,8 +829,6 @@ class StartupSyncService @Inject constructor(
                     "upserts=${result.appliedUpserts} deletes=${result.appliedDeletes}"
             )
             true
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
             libraryRepository.hasCompletedInitialPull = true
             Log.e(TAG, "Periodic Nuvio library pull failed profile=$profileId", e)
@@ -865,8 +873,6 @@ class StartupSyncService @Inject constructor(
                 watchedItemsSyncService.pushToRemote(profileId)
             }
             true
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to pull watched items, continuing with other syncs", e)
             false
@@ -938,26 +944,13 @@ class StartupSyncService @Inject constructor(
             // Evict deleted entries from CW enrichment cache so stale items
             // don't persist on screen via loadContinueWatching() cache restore.
             if (syncResult.deletedEntries > 0) {
-                val currentContentIds = watchProgressPreferences.getAllRawEntries(profileId)
-                    .values.mapTo(mutableSetOf()) { it.contentId }
-                val cachedInProgress = cwEnrichmentCache.getInProgressSnapshot()
-                val cachedNextUp = cwEnrichmentCache.getNextUpSnapshot()
-                val filteredInProgress = cachedInProgress.filter { it.contentId in currentContentIds }
-                val filteredNextUp = cachedNextUp.filter { it.contentId in currentContentIds }
-                if (filteredInProgress.size != cachedInProgress.size) {
-                    cwEnrichmentCache.saveInProgressSnapshot(filteredInProgress, force = true)
-                }
-                if (filteredNextUp.size != cachedNextUp.size) {
-                    cwEnrichmentCache.saveNextUpSnapshot(filteredNextUp, force = true)
-                }
+                evictDeletedContinueWatchingSnapshots(profileId, watchProgressPreferences, cwEnrichmentCache)
             }
             if (pushUnsynced && syncResult.preservedLocalItems) {
                 Log.d(TAG, "Detected unsynced watch progress, pushing to remote")
                 watchProgressSyncService.pushToRemote(profileId)
             }
             return Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
         } catch (e: Exception) {
             Log.e(TAG, failureMessage, e)
             return Result.failure(e)

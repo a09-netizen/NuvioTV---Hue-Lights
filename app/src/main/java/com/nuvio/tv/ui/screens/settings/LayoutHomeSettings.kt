@@ -249,8 +249,17 @@ internal fun LayoutSidebarSection(
             onToggle = { onEvent(LayoutSettingsEvent.SetSidebarCollapsed(!uiState.sidebarCollapsedByDefault)) }
         )
     }
-    // Live TV fork: where Discover goes, and whether the Calendar is in the menu, are set in
-    // Settings → Menu & Features (with the rest of the menu).
+    DiscoverLocationRow(
+        selectedLocation = uiState.discoverLocation,
+        rememberedLocation = uiState.lastNonOffDiscoverLocation,
+        onLocationSelected = { location -> onEvent(LayoutSettingsEvent.SetDiscoverLocation(location)) }
+    )
+    SettingsToggleRow(
+        title = stringResource(R.string.layout_hide_calendar),
+        subtitle = stringResource(R.string.layout_hide_calendar_sub),
+        checked = uiState.hideCalendar,
+        onToggle = { onEvent(LayoutSettingsEvent.SetHideCalendar(!uiState.hideCalendar)) }
+    )
 }
 
 @Composable

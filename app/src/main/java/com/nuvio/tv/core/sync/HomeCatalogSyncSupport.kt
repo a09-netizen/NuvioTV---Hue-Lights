@@ -7,6 +7,7 @@ import com.nuvio.tv.domain.model.Addon
 import com.nuvio.tv.domain.model.CatalogDescriptor
 import com.nuvio.tv.domain.model.Collection
 import com.nuvio.tv.domain.model.enabledAddons
+import com.nuvio.tv.domain.model.isHomeRequestEligible
 
 internal data class LocalHomeCatalogSettingsState(
     val orderKeys: List<String> = emptyList(),
@@ -36,17 +37,10 @@ internal fun homeCollectionKey(collectionId: String): String {
 
 internal fun List<String>.withLocalServerKeys(local: List<String>): List<String> =
     local.withIndex()
-        .filter { isLocalOnlyHomeKey(it.value) }
-        .fold(filterNot(::isLocalOnlyHomeKey).toMutableList()) { keys, (index, key) ->
+        .filter { ServerCatalog.isServerKey(it.value) }
+        .fold(filterNot(ServerCatalog::isServerKey).toMutableList()) { keys, (index, key) ->
             keys.apply { add(index.coerceAtMost(size), key) }
         }
-
-/**
- * Home rows the Nuvio account never hears about, so they keep their place when the account's
- * row order comes in: media-server catalogs, and (Live TV fork) Live TV and Sports rows.
- */
-internal fun isLocalOnlyHomeKey(key: String): Boolean =
-    ServerCatalog.isServerKey(key) || com.nuvio.tv.livetv.home.isLiveHomeRowKey(key)
 
 internal fun homeLegacyDisabledCatalogKey(
     addonBaseUrl: String,
@@ -168,8 +162,7 @@ private fun buildCatalogEntries(addons: List<Addon>): List<HomeCatalogSyncEntry>
 }
 
 private fun CatalogDescriptor.shouldShowOnHomeForSync(): Boolean {
-    if (isSearchOnlyCatalog()) {
-        return false
-    }
-    return !hasExplicitShowInHome || showInHome
+    if (isSearchOnlyCatalog()) return false
+    if (hasExplicitShowInHome) return showInHome
+    return isHomeRequestEligible()
 }

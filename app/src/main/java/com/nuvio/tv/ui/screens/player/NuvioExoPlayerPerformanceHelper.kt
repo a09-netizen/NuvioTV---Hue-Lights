@@ -10,8 +10,6 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.ScrubbingModeParameters
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
-import com.nuvio.tv.core.player.AdaptiveVodBufferLimit
-import com.nuvio.tv.core.player.BitrateAwareLoadControl
 import com.nuvio.tv.data.local.PlayerSettings
 import com.nuvio.tv.ui.screens.settings.MemoryBudget
 
@@ -85,6 +83,10 @@ object NuvioExoPlayerPerformanceHelper {
 
     @Volatile
     var targetBufferSizeMb: Int = 250
+
+    // The allocator recycles internally, so only its own counters show what is actually held.
+    @Volatile
+    var liveAllocator: DefaultAllocator? = null
 
     @Volatile
     var calculatedMemoryUsageMb: Int = 0
@@ -268,10 +270,7 @@ object NuvioExoPlayerPerformanceHelper {
      * Builds a [DefaultLoadControl] tuned for Nuvio performance when enabled,
      * or a standard ExoPlayer [DefaultLoadControl] when disabled.
      */
-    internal fun buildLoadControl(
-        chunkOverheadMb: Int = 0,
-        adaptiveBufferLimit: AdaptiveVodBufferLimit? = null
-    ): DefaultLoadControl {
+    fun buildLoadControl(context: Context? = null, chunkOverheadMb: Int = 0): DefaultLoadControl {
         return if (enabled) {
             val effectiveTargetBufferMb = (targetBufferSizeMb - chunkOverheadMb)
                 .coerceAtLeast(MemoryBudget.MIN_BUFFER_MB)
@@ -288,24 +287,12 @@ object NuvioExoPlayerPerformanceHelper {
                 )
             }
             val allocator = DefaultAllocator(true, DEFAULT_NUVIO_ALLOCATOR_SEGMENT_SIZE, 0, enabled)
+            liveAllocator = allocator
             val resolvedBackBufferMs = backBufferMs.coerceAtLeast(0)
             android.util.Log.i(
                 "ExoPerformance",
                 "buildLoadControl: targetBufferSizeMb=$targetBufferSizeMb, chunkOverheadMb=$chunkOverheadMb, effectiveTargetBufferMb=$effectiveTargetBufferMb, targetBytes=$targetBufferBytes, backBufferMs=$resolvedBackBufferMs"
             )
-            if (adaptiveBufferLimit != null) {
-                return BitrateAwareLoadControl(
-                    minBufferMs = minBufferMs,
-                    maxBufferMs = maxBufferMs,
-                    bufferForPlaybackMs = bufferForPlaybackMs,
-                    bufferForPlaybackAfterRebufferMs = bufferForPlaybackAfterRebufferMs,
-                    backBufferDurationMs = resolvedBackBufferMs,
-                    retainBackBufferFromKeyframe = true,
-                    budgetBytes = targetBufferBytes.toLong(),
-                    allocator = allocator,
-                    adaptiveBufferLimit = adaptiveBufferLimit
-                )
-            }
             DefaultLoadControl.Builder()
                 .setAllocator(allocator)
                 .setTargetBufferBytes(targetBufferBytes)

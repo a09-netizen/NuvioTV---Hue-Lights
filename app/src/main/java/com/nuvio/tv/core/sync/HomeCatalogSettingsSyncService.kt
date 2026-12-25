@@ -131,7 +131,7 @@ class HomeCatalogSettingsSyncService @Inject constructor(
                 if (localPayload.items.isNotEmpty()) {
                     isSyncingFromRemote = true
                     try {
-                        applyWithSharingGuard(localPayload)
+                        layoutPreferenceDataStore.applyCatalogSettingsFromRemote(localPayload)
                     } finally {
                         isSyncingFromRemote = false
                     }
@@ -168,7 +168,7 @@ class HomeCatalogSettingsSyncService @Inject constructor(
 
             isSyncingFromRemote = true
             try {
-                applyWithSharingGuard(remotePayload)
+                layoutPreferenceDataStore.applyCatalogSettingsFromRemote(remotePayload)
             } finally {
                 isSyncingFromRemote = false
             }
@@ -195,12 +195,6 @@ class HomeCatalogSettingsSyncService @Inject constructor(
         val addons = addonRepository.getInstalledAddons().first().enabledAddons()
         val collections = collectionsDataStore.getCurrentCollections()
         return layoutPreferenceDataStore.exportCatalogSettingsToSyncPayload(addons, collections)
-    }
-
-    private suspend fun applyWithSharingGuard(payload:SyncHomeCatalogPayload) {
-        val transaction=com.nuvio.tv.settings.sharing.SharingTransactions.begin()
-        try {layoutPreferenceDataStore.applyCatalogSettingsFromRemote(payload)}
-        finally {com.nuvio.tv.settings.sharing.SharingTransactions.finish(transaction)}
     }
 
     private suspend fun pushPayload(syncScope: HomeCatalogSyncScope, payload: SyncHomeCatalogPayload) {
@@ -234,7 +228,7 @@ class HomeCatalogSettingsSyncService @Inject constructor(
         settingsJson: JsonObject,
         localPayload: SyncHomeCatalogPayload
     ): SyncHomeCatalogPayload? = runCatching {
-        val decoded = json.decodeFromJsonElement(SyncHomeCatalogPayload.serializer(), com.nuvio.tv.settings.sharing.SharingHomeTransfer.mask(settingsJson,json.encodeToJsonElement(SyncHomeCatalogPayload.serializer(),localPayload).jsonObject,profileManager.activeProfileId.value))
+        val decoded = json.decodeFromJsonElement(SyncHomeCatalogPayload.serializer(), settingsJson)
         decoded.copy(
             hideUnreleasedContent = if (settingsJson.containsKey(HIDE_UNRELEASED_CONTENT_KEY)) {
                 decoded.hideUnreleasedContent
@@ -252,7 +246,7 @@ class HomeCatalogSettingsSyncService @Inject constructor(
         val remoteJson = cachedSharedSettings
             ?.takeIf { cached -> cached.scope == syncScope }
             ?.settingsJson
-        return mergeHomeCatalogSettingsJson(remoteJson, com.nuvio.tv.settings.sharing.SharingHomeTransfer.mask(localJson,remoteJson ?: JsonObject(emptyMap()),syncScope.profileId))
+        return mergeHomeCatalogSettingsJson(remoteJson, localJson)
     }
 
     private fun currentScope(profileId: Int): HomeCatalogSyncScope? {
