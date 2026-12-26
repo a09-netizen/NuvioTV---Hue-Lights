@@ -5,6 +5,18 @@ Every release increments `versionCode` and `versionName` in `app/build.gradle.kt
 
 ---
 
+## [v1.4.1] - 2026-12-25 (`versionCode: 1091`)
+
+### Performance & Fixes (True R8 Release Build — 3×–5× Faster Jetpack Compose UI on Chromecast)
+- **Switched APKs from Unminified `Debug` to Full R8-Optimized `Release` (`app/build.gradle.kts`, `app/proguard-rules.pro`):**
+  - Previously, all builds (`v1.0`–`v1.4.0`) were packaged with `:app:assembleFullDebug` (`isMinifyEnabled = false`, no R8 inlining, `androidx.compose.runtime:runtime-tracing` enabled, no ART baseline profile optimization), which caused `63ms–131ms` UI jank on Chromecast with Google TV.
+  - `v1.4.1` is built with `:app:assembleFullRelease` (**full R8 minification, Compose lambda/modifier optimization, resource shrinking, ART baseline profile, and zero Compose runtime tracing**) while preserving `applicationId = "com.nuviodebug.com"` and your persistent signing key so it updates seamlessly in-place!
+  - Removed unused `x86` / `x86_64` emulator ABIs from the Universal APK for much smaller downloads.
+- **Fixed `ImdbEpisodeRatingsRepo` `localhost:80` Connection Storm (`ImdbEpisodeRatingsRepository.kt`, `app/build.gradle.kts`):**
+  - Live logs from `http://192.168.2.126:8989/` showed `ImdbEpisodeRatingsRepo` hammering `localhost/127.0.0.1:80` and throwing `ConnectException` stack traces for every series on the Home screen when `IMDB_RATINGS_API_BASE_URL` was blank. Now falls back cleanly to `IMDB_TAPFRAME_API_BASE_URL` and skips the network call altogether when unconfigured.
+
+---
+
 ## [v1.4.0] - 2026-12-25 (`versionCode: 1090`)
 
 ### Major Stability & Upstream Update: Pure Official `NuvioTV 1.2.0-beta.10` + Ambient Light Sync

@@ -89,6 +89,9 @@ class ImdbEpisodeRatingsRepository @Inject constructor(
     }
 
     private suspend fun fetchFromSeriesGraph(tmdbId: Int): List<ExternalEpisodeRating> {
+        if (com.nuvio.tv.BuildConfig.IMDB_RATINGS_API_BASE_URL.isBlank()) {
+            return emptyList()
+        }
         return try {
             val response = seriesGraphApi.getSeasonRatings(tmdbId)
             if (!response.isSuccessful) {
